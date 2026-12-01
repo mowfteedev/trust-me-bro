@@ -10,6 +10,7 @@ import { useSession } from "./hooks/useSession.js";
 import { ConsoleLayout, ConsoleTab } from "./layouts/ConsoleLayout.js";
 import { LoginPage } from "./pages/LoginPage.js";
 import { NodeItem } from "./types/index.js";
+import { canUserOpenNodeSsh } from "./utils/fleet.js";
 
 export const App: React.FC = () => {
   const session = useSession();
@@ -43,8 +44,17 @@ export const App: React.FC = () => {
   }, [isDarkMode]);
 
   useEffect(() => {
-    if (!session.currentUser) setSelectedTerminalNode(null);
-  }, [session.currentUser]);
+    if (!session.currentUser || (selectedTerminalNode && !canUserOpenNodeSsh(selectedTerminalNode, session.currentUser))) {
+      setSelectedTerminalNode(null);
+    }
+  }, [session.currentUser, selectedTerminalNode]);
+
+  const openTerminal = (node: NodeItem) => {
+    if (!canUserOpenNodeSsh(node, session.currentUser)) {
+      return;
+    }
+    setSelectedTerminalNode(node);
+  };
 
   const handleLogin = async (password: string) => {
     const loggedIn = await session.login(password);
@@ -115,7 +125,7 @@ export const App: React.FC = () => {
         <ClusterOverview
           key={fleetContext?.id ?? "fleet"}
           currentUser={session.currentUser}
-          onOpenTerminal={setSelectedTerminalNode}
+          onOpenTerminal={openTerminal}
           focusSection="fleet"
           onNavigateFleet={() => setActiveTab("fleet")}
           initialNode={fleetContext}

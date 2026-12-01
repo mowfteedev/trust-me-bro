@@ -259,8 +259,8 @@ export async function attachBastionSession(
   try {
     const nodeRes = await query(
       isUuidIdentifier
-        ? 'SELECT id, name, ip_address, host_key_fingerprint, ssh_username, lifecycle_state, is_token_revoked FROM nodes WHERE id::text = $1 LIMIT 1;'
-        : 'SELECT id, name, ip_address, host_key_fingerprint, ssh_username, lifecycle_state, is_token_revoked FROM nodes WHERE (name = $1 OR id::text = $1) AND lifecycle_state = \'ACTIVE\' AND is_token_revoked = FALSE LIMIT 1;',
+        ? 'SELECT id, name, ip_address, access_mode, host_key_fingerprint, ssh_username, lifecycle_state, is_token_revoked FROM nodes WHERE id::text = $1 LIMIT 1;'
+        : 'SELECT id, name, ip_address, access_mode, host_key_fingerprint, ssh_username, lifecycle_state, is_token_revoked FROM nodes WHERE (name = $1 OR id::text = $1) AND lifecycle_state = \'ACTIVE\' AND is_token_revoked = FALSE LIMIT 1;',
       [nodeIdentifier]
     );
 
@@ -271,6 +271,11 @@ export async function attachBastionSession(
 
     if ((nodeRes.rows[0].lifecycle_state && nodeRes.rows[0].lifecycle_state !== 'ACTIVE') || nodeRes.rows[0].is_token_revoked) {
       runCleanup(4403, 'Node Retired', 'Máy chủ con đã bị thu hồi hoặc đang trong quy trình offboarding');
+      return;
+    }
+
+    if (nodeRes.rows[0].access_mode === 'MONITOR_ONLY') {
+      runCleanup(4403, 'Node Monitor Only', 'Máy chủ này đang ở chế độ Chỉ giám sát (MONITOR_ONLY), không cho phép mở phiên Web SSH');
       return;
     }
 
@@ -384,11 +389,15 @@ export async function attachBastionSession(
     // Tái kiểm tra trạng thái node trước khi cấp PTY shell
     try {
       const recheck = await query(
-        'SELECT id, lifecycle_state, is_token_revoked FROM nodes WHERE id = $1 LIMIT 1;',
+        'SELECT id, access_mode, lifecycle_state, is_token_revoked FROM nodes WHERE id = $1 LIMIT 1;',
         [targetNodeId]
       );
       if (recheck.rows.length === 0 || recheck.rows[0].lifecycle_state !== 'ACTIVE' || recheck.rows[0].is_token_revoked) {
         runCleanup(4403, 'Node Retired', 'Máy chủ con đã bị thu hồi hoặc đang offboarding trước khi PTY sẵn sàng');
+        return;
+      }
+      if (recheck.rows[0].access_mode === 'MONITOR_ONLY') {
+        runCleanup(4403, 'Node Monitor Only', 'Máy chủ này đang ở chế độ Chỉ giám sát (MONITOR_ONLY), không cho phép mở phiên Web SSH');
         return;
       }
     } catch {

@@ -37,11 +37,26 @@ function Assert-FirewallProfiles([string[]]$Interfaces) {
 }
 
 function Assert-WorkerState($State, [string]$Root) {
+    $modeProp = $State.PSObject.Properties['Mode']
+    $mode = if ($null -ne $modeProp -and $modeProp.Value) { [string]$modeProp.Value } else { 'REMOTE_MANAGE' }
+    if ($mode -notin @('MONITOR_ONLY', 'REMOTE_MANAGE')) {
+        throw 'Worker state has an unrecognized mode; no restore/check actions taken.'
+    }
+    if ($State.TunnelName -ne 'zt-worker') {
+        throw 'Worker state differs from fixed tunnel name; no restore/check actions taken.'
+    }
+    if ($mode -eq 'MONITOR_ONLY') {
+        $allowedMonitorRules = @('ZT-ServerOps-VPN-Inbound-Block')
+        if (@($State.RuleNames).Count -ne 1 -or
+            @($State.RuleNames | Where-Object { $_ -notin $allowedMonitorRules }).Count) {
+            throw 'MONITOR_ONLY worker state must own exactly ZT-ServerOps-VPN-Inbound-Block.'
+        }
+        return
+    }
     $expectedConfig = Join-Path $env:ProgramData 'ssh\sshd_config'
     $expectedBackup = Join-Path $Root 'sshd_config.before-zt'
     if ([IO.Path]::GetFullPath($State.ConfigPath) -ne [IO.Path]::GetFullPath($expectedConfig) -or
         [IO.Path]::GetFullPath($State.BackupPath) -ne [IO.Path]::GetFullPath($expectedBackup) -or
-        $State.TunnelName -ne 'zt-worker' -or
         @($State.RuleNames).Count -ne 2 -or
         @($State.RuleNames | Where-Object { $_ -notin @('ZT-ServerOps-SSH-VPN', 'ZT-ServerOps-SSH-Transport-Block') }).Count -or
         $State.SshdStartMode -notin @('Auto', 'Manual', 'Disabled')) {

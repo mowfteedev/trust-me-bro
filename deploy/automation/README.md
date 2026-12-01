@@ -50,12 +50,15 @@ tuyệt đối không xóa keys/DB/volume để né lỗi.
 `check` đối chiếu public Gateway ID qua HTTPS, core và collector; chưa chứng
 minh Worker hoặc Internet firewall khi chưa có Worker tham gia.
 
-Cấp file ghép riêng cho mỗi máy, mặc định 15 phút:
+Cấp file ghép riêng cho mỗi nút, mặc định 15 phút. Có hai chế độ:
+- **Mặc định v1 (bỏ `--access-mode`)** hoặc `--access-mode REMOTE_MANAGE`: **Giám sát + quản trị từ xa** (cấp tài khoản SSH thường và cho phép Admin mở Web SSH).
+- `--access-mode MONITOR_ONLY`: **Chỉ giám sát** (chỉ dựng WireGuard, Agent và chặn kết nối mới từ tunnel; không cài/chỉnh SSH và không cho phép Web SSH).
 
 ```sh
 sudo install -d -m 700 /root/worker-invites
 sudo python3 deploy/automation/gateway.py invite \
   --node-name node-linux-01 --worker-os linux --node-type VM \
+  --access-mode MONITOR_ONLY \
   --output /root/worker-invites/node-linux-01.json
 sudo python3 deploy/automation/gateway.py revoke --invitation-id INVITATION_UUID
 ```
@@ -78,12 +81,13 @@ sudo python3 deploy/automation/gateway.py revoke --invitation-id INVITATION_UUID
 - File lời mời đặt quyền `0600` (chỉ root/Admin đọc), chứa public identity/endpoint và mã ghép một lần. Quản trị viên chuyển file sang máy Worker qua kênh truyền bảo mật riêng (ví dụ: SCP, USB nội bộ); **tuyệt đối KHÔNG sao chép AWS private key (`.pem`/`.key`) hoặc secret của EC2 sang Worker**.
 - PostgreSQL chỉ lưu hash mã mời. Thu hồi mã ngăn claim/retry, không tự thu hồi token hay gỡ VPN của Worker đã hoạt động. Không gửi file ghép lên Git/chat.
 
-## Worker Linux
+## Nút Linux (Worker Linux)
 
 Debian/Ubuntu amd64/arm64, systemd, root tại console. Bộ cài có thể cài các
-gói WireGuard/OpenSSH/nftables còn thiếu. Phải đọc preflight trước khi dùng
-`--dedicated-worker`: bước này giới hạn SSH của máy vào VPN và áp dụng bảng
-firewall riêng. Cấu hình cũ được sao lưu, không flush toàn bộ ruleset.
+gói WireGuard/nftables (và OpenSSH nếu chọn `REMOTE_MANAGE`) còn thiếu.
+- Chế độ **Chỉ giám sát** (`MONITOR_ONLY`): giữ nguyên firewall/SSH/dịch vụ sẵn có của chủ máy, chỉ lọc inbound trên interface `zt-worker` (`policy accept` toàn host).
+- Chế độ **Giám sát + quản trị từ xa** (`REMOTE_MANAGE`): giới hạn SSH của nút vào VPN và áp dụng bảng firewall riêng; cấu hình cũ được sao lưu.
+- Dịch vụ `zt-agent.service` trên đường cài mới chạy với `DynamicUser=yes`, đọc `.env` (`0600 root:root`) qua systemd và ghi log ra `journald`.
 
 ```sh
 sudo python3 deploy/automation/worker.py check \
@@ -102,10 +106,14 @@ hạn, không thể dùng mã đó đăng ký máy khác. Không tạo lại hos
 `ok=true` yêu cầu VPN, API, service, listener/firewall và Gateway xác nhận
 peer/heartbeat/SSH ghim host key. `status` không có invite chỉ kiểm cục bộ.
 
-## Worker Windows
+## Nút Windows (Worker Windows)
 
-PowerShell5.1+, Windows amd64, console quản trị và NIC transport đúng tên.
+PowerShell 5.1+, Windows amd64, console quản trị và NIC transport đúng tên.
 Dùng `--worker-os windows` khi cấp invite, binary Windows và SHA256 riêng.
+Dịch vụ `ZTServerOpsAgent` mặc định chạy dưới danh tính ảo `NT SERVICE\ZTServerOpsAgent`
+(có thể đối chiếu tương thích với `-AgentServiceIdentity LocalService`).
+Chế độ `MONITOR_ONLY` chỉ thêm rule `ZT-ServerOps-VPN-Inbound-Block` trên interface VPN
+mà không thay đổi firewall profile global hay cấu hình OpenSSH của máy.
 
 ```powershell
 .\deploy\automation\worker.ps1 -Action check `
@@ -122,6 +130,25 @@ File invite cần ACL chỉ cho tài khoản cài/SYSTEM/Administrators. Có tù
 `-InstallPrerequisites` cho OpenSSH; WireGuard dùng bản chính thức đã cài hoặc
 MSI cục bộ kèm SHA256 qua `-WireGuardInstallerPath/-WireGuardInstallerSHA256`.
 Không tự tải/chạy executable chưa kiểm. CA nội bộ dùng `-CaFile`.
+
+### Chọn chế độ đăng ký nút
+
+- **Chỉ giám sát (`MONITOR_ONLY`)**: dùng cho nút chỉ cần gửi telemetry, trạng thái Online/Stale/Offline và cảnh báo (ví dụ máy cá nhân hoặc nút không muốn mở SSH). Không cài/chỉnh `sshd`, không tạo tài khoản SSH, giữ nguyên firewall/dịch vụ sẵn có của chủ máy (chỉ chặn kết nối mới đi vào từ interface VPN `zt-worker`).
+- **Giám sát + quản trị từ xa (`REMOTE_MANAGE`, hoặc mặc định v1)**: dùng cho VM/máy chủ chuyên dụng cần Admin mở Web SSH qua WireGuard. Yêu cầu tài khoản SSH thường (không `root`/`sudo`/`Administrators`), `sshd` chỉ lắng nghe trên IP VPN và cấu hình firewall bảo vệ cổng 22.
+- **Nền tảng & kiến trúc hỗ trợ**:
+  - Gateway: Linux `amd64`/`arm64`, Docker Compose v2, kernel WireGuard.
+  - Nút Linux: Debian / Ubuntu `amd64` / `arm64`, chạy `systemd`.
+  - Nút Windows: Windows 10/11 hoặc Windows Server 2022 `amd64`, PowerShell 5.1+.
+- **Theo dõi số liệu & xử lý khi chờ lâu**:
+  - Kiểm tra tại nút: Linux chạy `sudo python3 deploy/automation/worker.py status --invite <file.json>` và xem `journalctl -u zt-agent -n 30`; Windows chạy `.\deploy\automation\worker.ps1 -Action status` và xem `C:\ProgramData\ZT-ServerOps\agent\logs\agent.log`.
+  - Nếu bước chờ `claim` lâu: kiểm tra `wg show zt-worker` (handshake < 180s), `http://10.100.0.1:3000/readyz` và Dashboard; với `REMOTE_MANAGE` kiểm tra thêm `sshd` đang listen đúng IP VPN.
+- **Danh tính Agent & nâng cấp từ bản cũ**:
+  - Linux: đường cài mới dùng `DynamicUser=yes` (systemd đọc `.env` `0600 root:root` trước khi drop quyền). Nếu máy đã có tài khoản `zt-agent` tĩnh từ bản cũ, `preflight` cảnh báo và giữ nguyên tài khoản đó (không tự ý xóa).
+  - Windows: mặc định dùng Virtual Account `NT SERVICE\ZTServerOpsAgent` (ACL tối thiểu theo service SID); giữ `-AgentServiceIdentity LocalService` làm phương án đối chiếu tương thích. *(Kết quả chạy thực tế trên Debian/Windows VM: **CHƯA KIỂM CHỨNG** cho đến khi Codex nghiệm thu).*
+- **Khi một bước cài bị gián đoạn**:
+  - Không xóa journal (`/var/lib/zt-serverops/enrollment/state.json` trên Linux; `C:\ProgramData\ZT-ServerOps\enrollment\state.json` trên Windows).
+  - Chạy lại **đúng lệnh `install` với cùng `--invite` và `--agent-binary`** để tiếp tục với cùng `wireguard.private`, `node.token` và `identity_fingerprint`.
+  - Phân biệt tài nguyên bộ cài vs chủ máy qua trường `managed` và `owned_rules` trong `state.json`; nếu rollback báo `rollback_needs_review`, kiểm tra log JSON stderr và khôi phục thủ công theo `backup` trước khi cài lại.
 
 ## Thu hồi và gỡ Worker (Offboarding)
 

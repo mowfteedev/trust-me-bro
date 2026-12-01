@@ -38,11 +38,12 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [invitation_id, wireguard_public_key, ssh_host_public_key, node_token]
+              required: [invitation_id, wireguard_public_key, node_token]
               properties:
                 invitation_id: {type: string, format: uuid}
                 wireguard_public_key: {type: string, minLength: 44, maxLength: 44}
-                ssh_host_public_key: {type: string, minLength: 60, maxLength: 512}
+                ssh_host_public_key: {type: string, minLength: 60, maxLength: 512, nullable: true}
+                access_mode: {type: string, enum: [MONITOR_ONLY, REMOTE_MANAGE]}
                 node_token: {type: string, minLength: 32, maxLength: 128, writeOnly: true}
       responses:
         '200':
@@ -236,7 +237,7 @@ paths:
                   ticket: {type: string}
                   expires_in_seconds: {type: integer, maximum: 30}
         '401': {description: JWT không hợp lệ}
-        '403': {description: VIEWER bị từ chối}
+        '403': {description: VIEWER bị từ chối hoặc máy chủ ở chế độ MONITOR_ONLY / đã thu hồi}
         '503': {description: Không ghi được audit}
   /ws/terminal/{node_id}:
     get:
@@ -501,6 +502,10 @@ components:
   schemas:
     EnrollmentAssignment:
       type: object
+      description: |
+        Hỗ trợ hai biến thể phản hồi:
+        - Client v1 cũ (không gửi access_mode): không có access_mode/enrollment_ready, verification chỉ gồm đúng 3 khóa boolean (peer_applied, heartbeat_recent, ssh_authenticated).
+        - Client mới (chủ động gửi access_mode): trả thêm access_mode, enrollment_ready và verification có ssh_applicable, ssh_status; với MONITOR_ONLY thì bastion_public_key, ssh_username và ssh_authenticated là null.
       required: [version, status, gateway_id, invitation_id, node_id, node_name, node_ip,
         node_type, worker_os, ssh_username, registration_url, gateway_vpn_ip, gateway_api_url,
         wireguard_endpoint, wireguard_public_key, bastion_public_key, peer_ready, verification]
@@ -514,21 +519,34 @@ components:
         node_ip: {type: string, format: ipv4}
         node_type: {type: string, enum: [VM, BARE_METAL]}
         worker_os: {type: string, enum: [linux, windows]}
-        ssh_username: {type: string}
+        access_mode: {type: string, enum: [MONITOR_ONLY, REMOTE_MANAGE]}
+        ssh_username: {type: string, nullable: true}
         registration_url: {type: string, format: uri}
         gateway_vpn_ip: {type: string, format: ipv4}
         gateway_api_url: {type: string, format: uri}
         wireguard_endpoint: {type: string}
         wireguard_public_key: {type: string}
-        bastion_public_key: {type: string}
+        bastion_public_key: {type: string, nullable: true}
         peer_ready: {type: boolean}
+        enrollment_ready: {type: boolean}
         verification:
-          type: object
-          required: [peer_applied, heartbeat_recent, ssh_authenticated]
-          properties:
-            peer_applied: {type: boolean}
-            heartbeat_recent: {type: boolean}
-            ssh_authenticated: {type: boolean}
+          oneOf:
+            - type: object
+              required: [peer_applied, heartbeat_recent, ssh_authenticated]
+              additionalProperties: false
+              properties:
+                peer_applied: {type: boolean}
+                heartbeat_recent: {type: boolean}
+                ssh_authenticated: {type: boolean}
+            - type: object
+              required: [peer_applied, heartbeat_recent, ssh_applicable, ssh_status, ssh_authenticated]
+              additionalProperties: false
+              properties:
+                peer_applied: {type: boolean}
+                heartbeat_recent: {type: boolean}
+                ssh_applicable: {type: boolean}
+                ssh_status: {type: string, enum: [NOT_APPLICABLE, PENDING, VERIFIED]}
+                ssh_authenticated: {type: boolean, nullable: true}
     ManagedUser:
       allOf:
         - {$ref: '#/components/schemas/User'}
@@ -615,6 +633,8 @@ components:
         name: {type: string}
         ip_address: {type: string, format: ipv4}
         node_type: {type: string, enum: [DOCKER, VM, BARE_METAL]}
+        access_mode: {type: string, enum: [MONITOR_ONLY, REMOTE_MANAGE]}
+        ssh_enabled: {type: boolean}
         status: {type: string, enum: [HEALTHY, WARNING, OFFLINE]}
         last_seen: {type: string, format: date-time, nullable: true}
         latest_metric: {$ref: '#/components/schemas/MetricSnapshot'}

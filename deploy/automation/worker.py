@@ -37,9 +37,23 @@ FIREWALL_UNIT = Path('/etc/systemd/system/zt-worker-firewall.service')
 AGENT_ENV = Path('/opt/zt-serverops/agent/.env')
 AGENT_DIR = Path('/opt/zt-serverops/agent')
 AGENT_UNIT = Path('/etc/systemd/system/zt-agent.service')
-NEEDED = {'wg': 'wireguard-tools', 'wg-quick': 'wireguard-tools',
-          'sshd': 'openssh-server', 'ssh-keygen': 'openssh-client',
-          'nft': 'nftables', 'ip': 'iproute2', 'ss': 'iproute2'}
+NEEDED_COMMON = {'wg': 'wireguard-tools', 'wg-quick': 'wireguard-tools',
+                 'nft': 'nftables', 'ip': 'iproute2'}
+NEEDED_SSH = {'sshd': 'openssh-server', 'ssh-keygen': 'openssh-client', 'ss': 'iproute2'}
+NEEDED = {**NEEDED_COMMON, **NEEDED_SSH}
+
+
+def invite_access_mode(invite: dict) -> str:
+    return invite.get('access_mode', 'REMOTE_MANAGE')
+
+
+def verification_complete(assignment: dict, access_mode: str) -> bool:
+    if 'enrollment_ready' in assignment:
+        return bool(assignment['enrollment_ready'])
+    verification = assignment.get('verification', {})
+    if access_mode == 'MONITOR_ONLY':
+        return bool(verification.get('peer_applied') and verification.get('heartbeat_recent'))
+    return bool(verification.get('peer_applied') and verification.get('heartbeat_recent') and verification.get('ssh_authenticated'))
 
 
 def run(command: list[str], *, data: bytes | None = None, env: dict | None = None,
@@ -109,35 +123,54 @@ def preflight(invite: dict, binary: Path, digest: str, *, install: bool = False,
         errors.append('At least 128 MB nominal RAM is required for this small Linux Worker.')
     if shutil.disk_usage('/').free < 128 * 1024 * 1024:
         errors.append('At least 128 MiB of free disk space is required.')
-    missing = sorted({package for name, package in NEEDED.items() if not shutil.which(name)})
+    mode = invite_access_mode(invite)
+    required_tools = NEEDED_COMMON if mode == 'MONITOR_ONLY' else NEEDED
+    missing = sorted({package for name, package in required_tools.items() if not shutil.which(name)})
     if missing and (not allow_packages or not shutil.which('apt-get')):
-        errors.append('Required WireGuard/OpenSSH/nftables tools are missing.')
+        errors.append('Required WireGuard/nftables' + ('/OpenSSH' if mode == 'REMOTE_MANAGE' else '') + ' tools are missing.')
     previous = state()
     if previous and previous.get('phase') != 'uninstalled' and previous.get('invite_fingerprint') != invite_fingerprint(invite):
         errors.append('Worker already belongs to another invitation; its identity is preserved.')
     if previous and previous.get('phase') != 'uninstalled' and previous.get('agent_sha256') != digest.lower():
         errors.append('Agent differs from the saved install; use the established upgrade procedure.')
-    for managed in (STATE, TUNNEL, SSH_CONFIG, HOST_KEY, SSH_PUBLIC, SSH_UNIT, FIREWALL, FIREWALL_UNIT, AGENT_ENV, AGENT_DIR, AGENT_DIR / 'zt-agent', AGENT_UNIT):
+    managed_paths = [STATE, TUNNEL, FIREWALL, FIREWALL_UNIT, AGENT_ENV, AGENT_DIR, AGENT_DIR / 'zt-agent', AGENT_UNIT]
+    own_check_paths = [TUNNEL, FIREWALL, FIREWALL_UNIT, AGENT_ENV, AGENT_DIR, AGENT_UNIT]
+    if mode == 'REMOTE_MANAGE':
+        managed_paths.extend([SSH_CONFIG, HOST_KEY, SSH_PUBLIC, SSH_UNIT])
+        own_check_paths.extend([SSH_PUBLIC, SSH_UNIT])
+    for managed in managed_paths:
         assert_no_symlinks(managed)
     if not previous or previous.get('phase') == 'uninstalled':
-        if any(path.exists() for path in (TUNNEL, SSH_PUBLIC, SSH_UNIT, FIREWALL, FIREWALL_UNIT, AGENT_ENV, AGENT_DIR, AGENT_UNIT)):
+        if any(path.exists() for path in own_check_paths):
             errors.append('Existing Worker configuration has no automation ownership state; preserve it and review manually.')
         if shutil.which('ip') and run(['ip', 'link', 'show', 'zt-worker'], check=False):
             errors.append('An existing zt-worker interface is not owned by this installer.')
         if shutil.which('nft') and os.geteuid() == 0 and run(['nft', 'list', 'table', 'inet', 'zt_worker_auto'], check=False):
             errors.append('An existing zt_worker_auto firewall table is not owned by this installer.')
+    if mode == 'REMOTE_MANAGE':
+        try:
+            account = pwd.getpwnam(invite['ssh_username'])
+            groups = {grp.getgrgid(account.pw_gid).gr_name}
+            groups.update(group.gr_name for group in grp.getgrall() if invite['ssh_username'] in group.gr_mem)
+            if account.pw_uid == 0 or groups & {'sudo', 'wheel', 'docker', 'root'}:
+                errors.append('The existing SSH account has administrator/Docker privileges; use an ordinary dedicated account.')
+        except KeyError:
+            pass  # A fresh ordinary account is created only after the invitation is accepted.
+        notes.append('Dedicated install restricts host SSH to the Worker VPN address and backs up its previous configuration.')
+    else:
+        notes.append('MONITOR_ONLY install sets up WireGuard, Agent and drop-inbound firewall without touching host SSH.')
     try:
-        account = pwd.getpwnam(invite['ssh_username'])
-        groups = {grp.getgrgid(account.pw_gid).gr_name}
-        groups.update(group.gr_name for group in grp.getgrall() if invite['ssh_username'] in group.gr_mem)
-        if account.pw_uid == 0 or groups & {'sudo', 'wheel', 'docker', 'root'}:
-            errors.append('The existing SSH account has administrator/Docker privileges; use an ordinary dedicated account.')
+        static_agent = pwd.getpwnam('zt-agent')
+        if static_agent.pw_uid >= 1000 or static_agent.pw_shell not in ('/usr/sbin/nologin', '/bin/false'):
+            errors.append('Existing static zt-agent user is not an installer system account; review manually.')
+        else:
+            notes.append('Existing static zt-agent system account detected; DynamicUser=yes may reuse its UID unless retired separately.')
     except KeyError:
-        pass  # A fresh ordinary account is created only after the invitation is accepted.
-    notes.append('Dedicated install restricts host SSH to the Worker VPN address and backs up its previous configuration.')
+        pass
     notes.append('No router/Cloudflare/security-group changes. Independent Internet and reboot checks remain separate.')
     return {'scope': 'read_only_preflight', 'can_install': not errors, 'issues': errors,
             'packages_to_install': missing, 'node_name': invite['node_name'],
+            'access_mode': mode,
             'gateway_id': invite['gateway_id'], 'agent_sha256': digest.lower(),
             'existing_install': bool(previous), 'notes': notes}
 
@@ -180,11 +213,14 @@ def prepare(invite: dict, binary: Path, digest: str) -> dict:
     if STATE.stat().st_uid != 0 or STATE.stat().st_mode & 0o077:
         raise InstallError('Managed Worker state must be root-owned with mode0700.')
     (STATE / 'backup').mkdir(mode=0o700, exist_ok=True)
+    mode = invite_access_mode(invite)
+    tracked_services = ('wg-quick@zt-worker', 'zt-agent', 'zt-worker-firewall') if mode == 'MONITOR_ONLY' else ('ssh', 'wg-quick@zt-worker', 'zt-agent', 'zt-worker-firewall')
     value = {'version': 1, 'kind': 'zt-worker-automation', 'phase': 'preparing',
              'invite_fingerprint': invite_fingerprint(invite), 'agent_sha256': digest,
+             'access_mode': mode,
              'managed': {}, 'gateway_id': invite['gateway_id'], 'node_name': invite['node_name'],
              'original_services': {name: {'active': active(name), 'enabled': enabled(name)}
-                for name in ('ssh', 'wg-quick@zt-worker', 'zt-agent', 'zt-worker-firewall')}}
+                for name in tracked_services}}
     save(value)
     # Copy first, then verify the private staged copy to close a mutable-source race.
     content = binary.read_bytes()
@@ -196,9 +232,11 @@ def prepare(invite: dict, binary: Path, digest: str) -> dict:
 
 
 def identity(invite: dict, value: dict, read_only: bool = False) -> dict:
+    mode = invite_access_mode(invite)
+    is_mode_aware = 'access_mode' in invite
     private = STATE / 'wireguard.private'
     token = STATE / 'node.token'
-    if value.get('identity_fingerprint') and (not private.exists() or not token.exists() or not HOST_KEY.exists()):
+    if value.get('identity_fingerprint') and (not private.exists() or not token.exists() or (mode == 'REMOTE_MANAGE' and not HOST_KEY.exists())):
         raise InstallError('Saved Worker identity files are missing; restore them instead of generating replacements.')
     if not private.exists():
         if read_only:
@@ -207,17 +245,21 @@ def identity(invite: dict, value: dict, read_only: bool = False) -> dict:
     if not token.exists():
         write_private(token, secrets.token_urlsafe(48) + '\n')
     public = wireguard_key(run(['wg', 'pubkey'], data=private.read_bytes()).decode().strip())
-    # The system host identity is preserved. Generate only when absent.
-    if not HOST_KEY.exists():
-        if read_only:
-            raise InstallError('Worker SSH host key is missing.')
-        HOST_KEY.parent.mkdir(parents=True, exist_ok=True)
-        run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(HOST_KEY)], label='Host key creation')
-    if HOST_KEY.stat().st_uid != 0 or HOST_KEY.stat().st_mode & 0o077:
-        raise InstallError('SSH host private key must be root-owned and private.')
-    host_public = ssh_public_key(run(['ssh-keygen', '-y', '-f', str(HOST_KEY)]).decode().strip())
     payload = {'invitation_id': invite['invitation_id'], 'wireguard_public_key': public,
-               'ssh_host_public_key': host_public, 'node_token': token.read_text().strip()}
+               'node_token': token.read_text().strip()}
+    if is_mode_aware:
+        payload['access_mode'] = mode
+    if mode == 'REMOTE_MANAGE':
+        # The system host identity is preserved. Generate only when absent.
+        if not HOST_KEY.exists():
+            if read_only:
+                raise InstallError('Worker SSH host key is missing.')
+            HOST_KEY.parent.mkdir(parents=True, exist_ok=True)
+            run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(HOST_KEY)], label='Host key creation')
+        if HOST_KEY.stat().st_uid != 0 or HOST_KEY.stat().st_mode & 0o077:
+            raise InstallError('SSH host private key must be root-owned and private.')
+        host_public = ssh_public_key(run(['ssh-keygen', '-y', '-f', str(HOST_KEY)]).decode().strip())
+        payload['ssh_host_public_key'] = host_public
     fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     if value.get('identity_fingerprint') and value['identity_fingerprint'] != fingerprint:
         raise InstallError('Saved Worker keys changed; refusing to consume another identity.')
@@ -232,10 +274,11 @@ def identity(invite: dict, value: dict, read_only: bool = False) -> dict:
 
 def wait_enrollment(invite: dict, payload: dict, ca_file: Path | None, seconds: int,
                     full: bool = False) -> dict:
+    mode = invite_access_mode(invite)
     deadline = time.monotonic() + seconds
     while True:
         assignment = claim(invite, payload, ca_file)
-        if assignment['peer_ready'] and (not full or all(assignment['verification'].values())):
+        if assignment['peer_ready'] and (not full or verification_complete(assignment, mode)):
             return assignment
         if time.monotonic() >= deadline:
             raise InstallError('Gateway has not confirmed the required enrollment checks; retry preserves the same identity.')
@@ -284,7 +327,21 @@ def managed_write(path: Path, content: str, value: dict, mode: int = 0o600) -> N
         path.chmod(mode)
 
 
-def firewall_text(gateway: str, transport: str) -> str:
+def firewall_text(gateway: str, transport: str, access_mode: str = 'REMOTE_MANAGE') -> str:
+    if access_mode == 'MONITOR_ONLY':
+        # Host-neutral guard: keep policy accept for all existing host interfaces/services
+        # and filter only unsolicited inbound traffic arriving on zt-worker.
+        return '''add table inet zt_worker_auto
+delete table inet zt_worker_auto
+table inet zt_worker_auto {
+ chain input {
+  type filter hook input priority -10; policy accept;
+  iifname "zt-worker" ct state established,related accept
+  iifname "zt-worker" ct state invalid drop
+  iifname "zt-worker" drop
+ }
+}
+'''
     if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,15}', transport):
         raise InstallError('Transport interface name is invalid.')
     return f'''add table inet zt_worker_auto
@@ -305,6 +362,7 @@ table inet zt_worker_auto {{
 
 
 def configure(invite: dict, assignment: dict, value: dict, transport: str | None) -> None:
+    mode = invite_access_mode(invite)
     gateway, address = assignment['gateway_vpn_ip'], assignment['node_ip']
     if not transport:
         endpoint = invite['wireguard_endpoint'].rsplit(':', 1)[0]
@@ -312,17 +370,20 @@ def configure(invite: dict, assignment: dict, value: dict, transport: str | None
         transport = route[0].get('dev') if route else None
     if not transport or transport in ('lo', 'zt-worker'):
         raise InstallError('Cannot determine a safe transport interface; specify --transport-interface.')
-    user = invite['ssh_username']
-    try:
-        account = pwd.getpwnam(user)
-    except KeyError:
-        run(['useradd', '-m', '-s', '/bin/bash', user], label='SSH account creation')
-        run(['usermod', '-p', '*', user])
-        account = pwd.getpwnam(user)
-    groups = {grp.getgrgid(account.pw_gid).gr_name}
-    groups.update(group.gr_name for group in grp.getgrall() if user in group.gr_mem)
-    if account.pw_uid == 0 or groups & {'sudo', 'wheel', 'docker', 'root'}:
-        raise InstallError('The dedicated SSH account must not have administrator/Docker privileges.')
+
+    if mode == 'REMOTE_MANAGE':
+        user = invite['ssh_username']
+        try:
+            account = pwd.getpwnam(user)
+        except KeyError:
+            run(['useradd', '-m', '-s', '/bin/bash', user], label='SSH account creation')
+            run(['usermod', '-p', '*', user])
+            account = pwd.getpwnam(user)
+        groups = {grp.getgrgid(account.pw_gid).gr_name}
+        groups.update(group.gr_name for group in grp.getgrall() if user in group.gr_mem)
+        if account.pw_uid == 0 or groups & {'sudo', 'wheel', 'docker', 'root'}:
+            raise InstallError('The dedicated SSH account must not have administrator/Docker privileges.')
+
     private = (STATE / 'wireguard.private').read_text().strip()
     managed_write(TUNNEL, f'''[Interface]
 PrivateKey = {private}
@@ -334,8 +395,11 @@ Endpoint = {invite['wireguard_endpoint']}
 AllowedIPs = {gateway}/32
 PersistentKeepalive = 25
 ''', value)
-    managed_write(SSH_PUBLIC, ssh_public_key(invite['bastion_public_key']) + '\n', value, 0o644)
-    managed_write(SSH_CONFIG, f'''Port 22
+
+    if mode == 'REMOTE_MANAGE':
+        user = invite['ssh_username']
+        managed_write(SSH_PUBLIC, ssh_public_key(invite['bastion_public_key']) + '\n', value, 0o644)
+        managed_write(SSH_CONFIG, f'''Port 22
 AddressFamily inet
 ListenAddress {address}
 HostKey {HOST_KEY}
@@ -353,11 +417,12 @@ X11Forwarding no
 PermitTunnel no
 PermitTTY yes
 ''', value)
-    managed_write(SSH_UNIT, '''[Unit]
+        managed_write(SSH_UNIT, '''[Unit]
 Wants=wg-quick@zt-worker.service zt-worker-firewall.service
 After=wg-quick@zt-worker.service zt-worker-firewall.service
 ''', value)
-    managed_write(FIREWALL, firewall_text(gateway, transport), value)
+
+    managed_write(FIREWALL, firewall_text(gateway, transport, mode), value)
     managed_write(FIREWALL_UNIT, f'''[Unit]
 Description=ZT dedicated Worker inbound guard
 Before=ssh.service wg-quick@zt-worker.service
@@ -371,7 +436,8 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 ''', value)
-    run(['sshd', '-t'], label='SSH configuration validation')
+    if mode == 'REMOTE_MANAGE':
+        run(['sshd', '-t'], label='SSH configuration validation')
     run(['nft', '-c', '-f', str(FIREWALL)], label='Firewall validation')
     value['phase'] = 'config_written'
     value['transport_interface'] = transport
@@ -379,8 +445,9 @@ WantedBy=multi-user.target
     run(['systemctl', 'daemon-reload'])
     run(['systemctl', 'enable', '--now', 'zt-worker-firewall.service'], label='Worker firewall activation')
     run(['systemctl', 'enable', '--now', 'wg-quick@zt-worker.service'], label='WireGuard startup')
-    run(['systemctl', 'restart', 'ssh.service'], label='VPN-only SSH startup')
-    run(['systemctl', 'enable', 'ssh.service'])
+    if mode == 'REMOTE_MANAGE':
+        run(['systemctl', 'restart', 'ssh.service'], label='VPN-only SSH startup')
+        run(['systemctl', 'enable', 'ssh.service'])
     value['phase'] = 'network_active'
     save(value)
 
@@ -409,7 +476,8 @@ def install_agent(invite: dict, value: dict) -> None:
     environment.update({'NODE_TOKEN': token,
                         'NODE_ID': invite['node_name'], 'NETWORK_INTERFACE': 'zt-worker',
                         'DISK_MOUNT_POINT': '/', 'GATEWAY_URL': 'http://10.100.0.1:3000',
-                        'ZT_AGENT_BINARY': str(STATE / 'zt-agent')})
+                        'ZT_AGENT_BINARY': str(STATE / 'zt-agent'),
+                        'ZT_AGENT_DYNAMIC_USER': '1'})
     if AGENT_ENV.exists():
         old = dict(line.split('=', 1) for line in AGENT_ENV.read_text().splitlines() if '=' in line)
         for key in ('NODE_TOKEN', 'NODE_ID', 'NETWORK_INTERFACE', 'DISK_MOUNT_POINT', 'GATEWAY_URL'):
@@ -444,8 +512,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=zt-agent
-Group=zt-agent
+DynamicUser=yes
 WorkingDirectory={AGENT_DIR}
 Environment=GOMAXPROCS=1
 EnvironmentFile={AGENT_ENV}
@@ -468,8 +535,10 @@ WantedBy=multi-user.target
     save(value)
 
 
-def local_checks(assignment: dict) -> dict:
-    services = {name: active(name) for name in ('zt-agent', 'ssh', 'wg-quick@zt-worker', 'zt-worker-firewall')}
+def local_checks(assignment: dict, access_mode: str | None = None) -> dict:
+    mode = access_mode or assignment.get('access_mode', 'REMOTE_MANAGE')
+    service_names = ('zt-agent', 'wg-quick@zt-worker', 'zt-worker-firewall') if mode == 'MONITOR_ONLY' else ('zt-agent', 'ssh', 'wg-quick@zt-worker', 'zt-worker-firewall')
+    services = {name: active(name) for name in service_names}
     handshakes = run(['wg', 'show', 'zt-worker', 'latest-handshakes'], check=False).decode().splitlines()
     fresh = any(len(line.split()) == 2 and line.split()[1].isdigit() and
                 0 < time.time() - int(line.split()[1]) < 180 for line in handshakes)
@@ -482,18 +551,33 @@ def local_checks(assignment: dict) -> dict:
             ready = response.status == 200 and data.get('status') == 'READY'
     except Exception:
         pass
-    listeners = run(['ss', '-H', '-lnt', 'sport', '=', ':22'], check=False).decode().splitlines()
-    ssh_only_vpn = bool(listeners) and all(len(line.split()) >= 4 and
-        line.split()[3] == assignment['node_ip'] + ':22' for line in listeners)
+    ssh_only_vpn: bool | None = None
+    if mode == 'REMOTE_MANAGE':
+        listeners = run(['ss', '-H', '-lnt', 'sport', '=', ':22'], check=False).decode().splitlines()
+        ssh_only_vpn = bool(listeners) and all(len(line.split()) >= 4 and
+            line.split()[3] == assignment['node_ip'] + ':22' for line in listeners)
     guard = bool(run(['nft', 'list', 'table', 'inet', 'zt_worker_auto'], check=False))
     return {'services': services, 'wireguard_handshake_recent': fresh,
             'gateway_ready': ready, 'ssh_only_vpn': ssh_only_vpn, 'inbound_guard_present': guard}
 
 
+def local_ok(local: dict, access_mode: str = 'REMOTE_MANAGE') -> bool:
+    if not all(local['services'].values()):
+        return False
+    if not local['wireguard_handshake_recent'] or not local['gateway_ready'] or not local['inbound_guard_present']:
+        return False
+    if access_mode == 'REMOTE_MANAGE':
+        return bool(local['ssh_only_vpn'])
+    return True
+
+
 def rollback(value: dict) -> bool:
     """Restore only files/services recorded by this install; never flush host rules."""
     complete = True
-    for service in ('zt-agent', 'ssh', 'wg-quick@zt-worker', 'zt-worker-firewall'):
+    services_to_stop = ('zt-agent', 'wg-quick@zt-worker', 'zt-worker-firewall')
+    if value.get('access_mode', 'REMOTE_MANAGE') == 'REMOTE_MANAGE':
+        services_to_stop = ('zt-agent', 'ssh', 'wg-quick@zt-worker', 'zt-worker-firewall')
+    for service in services_to_stop:
         run(['systemctl', 'stop', service], check=False)
     run(['nft', 'delete', 'table', 'inet', 'zt_worker_auto'], check=False)
     for name, info in reversed(list(value.get('managed', {}).items())):
@@ -585,11 +669,12 @@ def install(args) -> dict:
             raise InstallError('A previous rollback needs console review before retrying.')
         payload = identity(invite, value)
         assignment = wait_enrollment(invite, payload, args.ca_file, args.wait_seconds)
+        mode = invite_access_mode(invite)
         if value['phase'] == 'complete':
-            local = local_checks(assignment)
-            if (all(local['services'].values()) and all(local[x] for x in local if x != 'services') and
-                    all(assignment['verification'].values())):
+            local = local_checks(assignment, mode)
+            if local_ok(local, mode) and verification_complete(assignment, mode):
                 return {'ok': True, 'already_installed': True, 'node_name': invite['node_name'],
+                        'access_mode': mode,
                         'node_ip': assignment['node_ip'], 'gateway_id': invite['gateway_id'],
                         'checks': local, 'gateway_verification': assignment['verification'],
                         'still_required': ['Independent Internet firewall probe', 'Reboot verification'],
@@ -604,12 +689,11 @@ def install(args) -> dict:
             install_agent(invite, value)
             deadline = time.monotonic() + args.wait_seconds
             while True:
-                local = local_checks(assignment)
-                if (all(local['services'].values()) and local['wireguard_handshake_recent'] and
-                        local['gateway_ready'] and local['ssh_only_vpn'] and local['inbound_guard_present']):
+                local = local_checks(assignment, mode)
+                if local_ok(local, mode):
                     break
                 if time.monotonic() >= deadline:
-                    raise InstallError('Local VPN/Agent/SSH checks did not complete; managed changes will be rolled back.')
+                    raise InstallError('Local VPN/Agent' + ('/SSH' if mode == 'REMOTE_MANAGE' else '') + ' checks did not complete; managed changes will be rolled back.')
                 time.sleep(3.2)
             verified = wait_enrollment(invite, payload, args.ca_file, args.wait_seconds, full=True)
             value['phase'] = 'complete'
@@ -618,6 +702,7 @@ def install(args) -> dict:
             value['verification'] = verified['verification']
             save(value)
             return {'ok': True, 'node_name': invite['node_name'], 'node_ip': verified['node_ip'],
+                    'access_mode': mode,
                     'gateway_id': invite['gateway_id'], 'checks': local,
                     'gateway_verification': verified['verification'],
                     'still_required': ['Independent Internet firewall probe', 'Reboot verification'],
@@ -632,18 +717,21 @@ def status(args) -> dict:
     value = state()
     if not value or 'assignment' not in value:
         raise InstallError('No assigned automation Worker exists on this machine.')
-    checks = local_checks(value['assignment'])
+    mode = value.get('access_mode') or value['assignment'].get('access_mode', 'REMOTE_MANAGE')
+    checks = local_checks(value['assignment'], mode)
     verification = None
+    verified_ok = False
     if args.invite:
         invite = validate_invite(read_private_json(args.invite), 'linux', allow_expired=True)
         if invite_fingerprint(invite) != value['invite_fingerprint']:
             raise InstallError('Invitation differs from the installed Worker.')
         payload = identity(invite, value, read_only=True)
-        verification = claim(invite, payload, args.ca_file)['verification']
-    return {'ok': all(checks['services'].values()) and all(checks[x] for x in checks if x != 'services') and
-                  verification is not None and all(verification.values()),
+        assignment = claim(invite, payload, args.ca_file)
+        verification = assignment['verification']
+        verified_ok = verification_complete(assignment, mode)
+    return {'ok': local_ok(checks, mode) and verified_ok,
             'scope': 'local_checks_and_authenticated_gateway' if verification else 'local_checks_only',
-            'phase': value['phase'], 'checks': checks, 'gateway_verification': verification,
+            'phase': value['phase'], 'access_mode': mode, 'checks': checks, 'gateway_verification': verification,
             'state_file': str(JOURNAL)}
 
 

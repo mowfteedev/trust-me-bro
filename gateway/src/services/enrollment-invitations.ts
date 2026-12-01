@@ -7,8 +7,9 @@ const IssueInput = z.object({
   node_name: z.string().regex(/^[A-Za-z0-9_-]{3,64}$/),
   node_type: z.enum(['VM', 'BARE_METAL']).default('VM'),
   worker_os: z.enum(['linux', 'windows']),
+  access_mode: z.enum(['MONITOR_ONLY', 'REMOTE_MANAGE']).optional(),
   ssh_username: z.string().regex(/^[a-z][a-z0-9_-]{0,19}$/)
-    .refine(value => !['root','admin','administrator'].includes(value)).default('ztuser'),
+    .refine(value => !['root','admin','administrator'].includes(value)).nullable().optional(),
   ttl_seconds: z.number().int().min(60).max(86400).default(900),
   node_ip: z.string().ip({ version: 'v4' }).optional(),
 }).strict();
@@ -24,6 +25,12 @@ export async function issueEnrollment(client: Client, input: unknown, metadata: 
     throw new EnrollmentError(400, 'INVALID_INVITATION_INPUT');
   }
   const value = parsed.data;
+  const explicitMode = value.access_mode !== undefined;
+  const accessMode = value.access_mode ?? 'REMOTE_MANAGE';
+  if (accessMode === 'MONITOR_ONLY' && value.ssh_username != null) {
+    throw new EnrollmentError(400, 'INVALID_INVITATION_INPUT');
+  }
+  const sshUsername = accessMode === 'MONITOR_ONLY' ? null : (value.ssh_username ?? 'ztuser');
   const token = crypto.randomBytes(32).toString('hex');
   await client.query('BEGIN');
   try {
@@ -46,15 +53,42 @@ export async function issueEnrollment(client: Client, input: unknown, metadata: 
       ORDER BY candidate LIMIT 1`, [value.node_ip ?? null]);
     if (!available.rows[0]) throw new EnrollmentError(409, 'NO_AVAILABLE_WORKER_ADDRESS');
     const created = await client.query<{ id: string; expires_at: Date }>(`INSERT INTO public.worker_enrollments
-      (gateway_id,token_hash,node_name,node_ip,node_type,worker_os,ssh_username,expires_at)
-      VALUES($1,$2,$3,$4::inet,$5,$6,$7,clock_timestamp()+make_interval(secs=>$8)) RETURNING id,expires_at`,
+      (gateway_id,token_hash,node_name,node_ip,node_type,worker_os,access_mode,ssh_username,expires_at)
+      VALUES($1,$2,$3,$4::inet,$5,$6,$7,$8,clock_timestamp()+make_interval(secs=>$9)) RETURNING id,expires_at`,
     [metadata.gateway_id, digest(token), value.node_name, available.rows[0].ip,
-      value.node_type, value.worker_os, value.ssh_username, value.ttl_seconds]);
+      value.node_type, value.worker_os, accessMode, sshUsername, value.ttl_seconds]);
     await client.query('COMMIT');
-    const { gateway_api_url: _api, ...invitationMetadata } = metadata;
-    return { version: 1, ...invitationMetadata, invitation_id: created.rows[0].id, join_token: token,
-      expires_at: created.rows[0].expires_at.toISOString(), node_name: value.node_name,
-      node_type: value.node_type, worker_os: value.worker_os, ssh_username: value.ssh_username };
+    const { gateway_api_url: _api, bastion_public_key: bastionPublicKey, ...sharedMetadata } = metadata;
+    const baseInvitation = {
+      version: 1,
+      ...sharedMetadata,
+      invitation_id: created.rows[0].id,
+      join_token: token,
+      expires_at: created.rows[0].expires_at.toISOString(),
+      node_name: value.node_name,
+      node_type: value.node_type,
+      worker_os: value.worker_os,
+    };
+    // Legacy v1 installers enforce an exact 14-key invitation shape when access_mode is omitted.
+    if (!explicitMode) {
+      return {
+        ...baseInvitation,
+        bastion_public_key: bastionPublicKey,
+        ssh_username: sshUsername,
+      };
+    }
+    if (accessMode === 'MONITOR_ONLY') {
+      return {
+        ...baseInvitation,
+        access_mode: accessMode,
+      };
+    }
+    return {
+      ...baseInvitation,
+      access_mode: accessMode,
+      bastion_public_key: bastionPublicKey,
+      ssh_username: sshUsername,
+    };
   } catch (error) { await client.query('ROLLBACK'); throw error; }
 }
 
@@ -74,13 +108,13 @@ export async function enrollmentStatus(client: Client, input: unknown) {
   const admins = await client.query("SELECT count(*)::int n FROM public.users WHERE role='ADMIN' AND is_active");
   const result: Record<string, unknown> = { active_admins: admins.rows[0].n };
   if (value.data.invitation_id) {
-    const r = await client.query(`SELECT id,node_name,(consumed_at IS NOT NULL) consumed,
+    const r = await client.query(`SELECT id,node_name,access_mode,(consumed_at IS NOT NULL) consumed,
       (revoked_at IS NOT NULL) revoked,(expires_at<=clock_timestamp()) expired
       FROM public.worker_enrollments WHERE id=$1`, [value.data.invitation_id]);
     result.invitation = r.rows[0] ?? null;
   }
   if (value.data.node_name) {
-    const r = await client.query(`SELECT name,status,last_seen,ssh_username FROM public.nodes
+    const r = await client.query(`SELECT name,status,last_seen,access_mode,ssh_username FROM public.nodes
       WHERE name=$1 ORDER BY (lifecycle_state = 'ACTIVE') DESC, created_at DESC LIMIT 1`, [value.data.node_name]);
     result.node = r.rows[0] ?? null;
   }

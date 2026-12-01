@@ -61,9 +61,48 @@ async function main(){
  process.env.ENROLLMENT_BASTION_PUBLIC_KEY=host;
  process.env.ENROLLMENT_REQUEST_DIR=path.join(directory,'requests');process.env.ENROLLMENT_ACK_DIR=path.join(directory,'acks');
  fs.mkdirSync(process.env.ENROLLMENT_REQUEST_DIR,{mode:0o700});fs.mkdirSync(process.env.ENROLLMENT_ACK_DIR,{mode:0o755});
- await require('./dist/services/migration-runner.js').runMigrations();
+ const { runMigrations } = require('./dist/services/migration-runner.js');
  db=new Pool({connectionString:migration.toString(),connectionTimeoutMillis:3000});
  app=new Pool({connectionString:runtime.toString(),connectionTimeoutMillis:3000});
+ const migrationDirectory = path.resolve('migrations');
+ const oldWorkspace = path.join(directory, 'old-schema');
+ const oldMigrations = path.join(oldWorkspace, 'migrations');
+ fs.mkdirSync(oldMigrations, { recursive: true });
+ for (const file of fs.readdirSync(migrationDirectory)) {
+  if (/^0(?:0\d|1[0-6])_.*\.sql$/.test(file)) {
+   fs.copyFileSync(path.join(migrationDirectory, file), path.join(oldMigrations, file));
+  }
+ }
+ const workspace = process.cwd();
+ try {
+  process.chdir(oldWorkspace);
+  await runMigrations();
+ } finally {
+  process.chdir(workspace);
+ }
+ const { enrollmentPublicConfig, normalizeEnrollmentClaim } = require('./dist/services/enrollment-contract.js');
+ const oldGateway = enrollmentPublicConfig(process.env).gateway_id;
+ const oldInvite = { invitation_id: crypto.randomUUID(), join_token: crypto.randomBytes(32).toString('hex') };
+ const oldClaim = makeClaim(oldInvite.invitation_id);
+ const normalized = normalizeEnrollmentClaim(oldClaim);
+ const oldHash = hash(JSON.stringify({
+  invitation_id: oldClaim.invitation_id,
+  wireguard_public_key: oldClaim.wireguard_public_key,
+  ssh_host_public_key: normalized.ssh_host_public_key,
+  node_token_hash: hash(oldClaim.node_token),
+ }));
+ await db.query(`
+  INSERT INTO worker_enrollments (id, gateway_id, token_hash, node_name, node_ip,
+   node_type, worker_os, ssh_username, expires_at)
+  VALUES ($1,$2,$3,'pre-migration-worker','10.100.0.249','VM','linux','ztuser',now()+interval '5 minutes')
+ `, [oldInvite.invitation_id, oldGateway, hash(oldInvite.join_token)]);
+ const oldNode = (await app.query(
+  'SELECT * FROM public.claim_worker_enrollment($1,$2,$3,$4,$5,$6,$7,$8)',
+  [oldInvite.invitation_id, hash(oldInvite.join_token), oldGateway, oldHash,
+   hash(oldClaim.node_token), oldClaim.node_token.slice(0, 8),
+   normalized.host_key_fingerprint, oldClaim.wireguard_public_key],
+ )).rows[0];
+ await runMigrations();
  ({config}=require('./dist/config/env.js'));({closeDatabasePool:closePool}=require('./dist/services/db.js'));
  server=await require('./dist/app.js').buildServer();
  const metadata=require('./dist/services/enrollment-contract.js').enrollmentPublicConfig(process.env);
@@ -77,6 +116,19 @@ async function main(){
   headers:{'x-enrollment-token':token},payload:body});
  const ack=(invite,body,ip)=>fs.writeFileSync(path.join(process.env.ENROLLMENT_ACK_DIR,invite.invitation_id+'.ready'),
   body.wireguard_public_key+'\n'+ip+'\n',{mode:0o644});
+
+ const oldRetry = await send(oldInvite, oldClaim);
+ assert.equal(oldRetry.statusCode, 202);
+ assert.equal(oldRetry.json().node_id, oldNode.node_id);
+ assert.equal(oldRetry.json().node_ip, oldNode.node_ip);
+ assert.equal(oldRetry.json().ssh_username, oldNode.ssh_username);
+ const upgradedNode = (await db.query(
+  'SELECT access_mode, host_key_fingerprint FROM nodes WHERE id = $1',
+  [oldNode.node_id],
+ )).rows[0];
+ assert.equal(upgradedNode.access_mode, 'REMOTE_MANAGE');
+ assert.equal(upgradedNode.host_key_fingerprint, normalized.host_key_fingerprint);
+ check('migration 017 preserves consumed v1 invitation, node identity, and pinned SSH key');
 
  const migrationsDir = [path.resolve(process.cwd(), 'migrations'), path.resolve(process.cwd(), 'gateway/migrations')].find(d => fs.existsSync(d));
  const expectedMigrationCount = fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).length;
@@ -98,7 +150,7 @@ async function main(){
  assert.equal(a.version,1);assert.equal(a.gateway_id,metadata.gateway_id);assert.equal(a.registration_url,metadata.registration_url);
  assert.equal((await send(a,body,'0'.repeat(64))).statusCode,401);
  assert.equal((await send(a,{...body,node_ip:'192.0.2.99'})).statusCode,400);
- assert.equal((await db.query('SELECT count(*)::int n FROM nodes')).rows[0].n,0);
+ assert.equal((await db.query('SELECT count(*)::int n FROM nodes WHERE name = $1', [a.node_name])).rows[0].n, 0);
  check('wrong code and client-chosen assignment rejected before node creation');
 
  const r=await send(a,body);assert.equal(r.statusCode,202,r.body);
@@ -203,6 +255,30 @@ async function main(){
  }
  assert(!fs.existsSync(path.join(directory,'keys')));assert(!fs.existsSync(path.join(directory,'demo-login.env')));
  check('bootstrap rejects malformed/password-argv input and writes no plaintext credential files');
+
+ const monitor = issue({ access_mode: 'MONITOR_ONLY' });
+ const monitorClaim = makeClaim(monitor.invitation_id);
+ const wrongMode = await send(monitor, { ...monitorClaim, access_mode: 'REMOTE_MANAGE' });
+ assert.equal(wrongMode.statusCode, 409);
+ delete monitorClaim.ssh_host_public_key;
+ monitorClaim.access_mode = 'MONITOR_ONLY';
+ const pendingMonitor = await send(monitor, monitorClaim);
+ assert.equal(pendingMonitor.statusCode, 202);
+ const monitorNode = pendingMonitor.json();
+ assert.equal(monitorNode.enrollment_ready, false);
+ assert.equal(monitorNode.ssh_username, null);
+ ack(monitor, monitorClaim, monitorNode.node_ip);
+ await db.query(
+  "UPDATE nodes SET status = 'HEALTHY', last_seen = now() WHERE id = $1",
+  [monitorNode.node_id],
+ );
+ const readyMonitor = await send(monitor, monitorClaim);
+ assert.equal(readyMonitor.statusCode, 200);
+ assert.equal(readyMonitor.json().node_id, monitorNode.node_id);
+ assert.equal(readyMonitor.json().enrollment_ready, true);
+ assert.equal(readyMonitor.json().verification.ssh_status, 'NOT_APPLICABLE');
+ check('monitor-only rejects a conflicting requested mode and completes the same enrollment without SSH');
+
  console.log('Enrollment runtime checks PASS: '+checks.length);
 }
 main().catch(error=>{console.error('FAIL enrollment runtime:',error.message);process.exitCode=1}).finally(async()=>{

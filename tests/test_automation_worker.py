@@ -180,6 +180,15 @@ class LocalMutationTests(unittest.TestCase):
         with self.assertRaises(support.InstallError):
             worker.firewall_text('10.100.0.1', 'ens3";flush ruleset')
 
+    def test_monitor_only_firewall_filters_only_the_managed_tunnel(self):
+        rules = worker.firewall_text('10.100.0.1', 'ens3', 'MONITOR_ONLY')
+        self.assertIn('policy accept', rules)
+        self.assertIn('iifname "zt-worker" ct state established,related accept', rules)
+        self.assertIn('iifname "zt-worker" drop', rules)
+        self.assertNotIn('policy drop', rules)
+        self.assertNotIn('hook forward', rules)
+        self.assertNotIn('tcp dport 22', rules)
+
 
 class TLSHandler(http.server.BaseHTTPRequestHandler):
     mode = 'success'

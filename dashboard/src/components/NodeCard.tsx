@@ -3,6 +3,7 @@ import { NodeItem, MetricSnapshot, UserSession } from "../types/index.js";
 import { Server, Terminal, ChevronRight } from "lucide-react";
 import { StatusBadge } from "./StatusBadge.js";
 import { formatAge, formatDateTime, nodeTypeLabel } from "../utils/format.js";
+import { canUserOpenNodeSsh, getNodeSshActionState, isNodeMonitorOnly, nodeAccessModeLabel } from "../utils/fleet.js";
 
 interface NodeCardProps {
   node: NodeItem;
@@ -31,16 +32,11 @@ export const NodeCard: React.FC<NodeCardProps> = ({
       ? (latestMetric.memory_used_bytes / latestMetric.memory_total_bytes) * 100
       : undefined;
   const isNonActiveOrRevoked = (node.lifecycle_state && node.lifecycle_state !== "ACTIVE") || node.is_token_revoked === true;
-  const sshDisabled = node.status === "OFFLINE" || isNonActiveOrRevoked;
-  const sshTitle = node.lifecycle_state === "REMOVED"
-    ? "Máy chủ đã gỡ bỏ"
-    : isNonActiveOrRevoked
-      ? "Máy chủ đang gỡ bỏ (truy cập SSH đã thu hồi)"
-      : node.status === "OFFLINE"
-        ? "Máy chủ đang Offline"
-        : "Mở Web SSH";
+  const monitorOnly = isNodeMonitorOnly(node);
+  const canOpenSsh = canUserOpenNodeSsh(node, currentUser);
+  const { disabled: sshDisabled, title: sshTitle } = getNodeSshActionState(node, sourceStale);
   return (
-    <article className={`node-card ${isSelected ? "selected" : ""}`} data-stale={sourceStale || node.status !== "HEALTHY" || isNonActiveOrRevoked}>
+    <article className={`node-card ${isSelected ? "selected" : ""}`} data-stale={sourceStale || node.status !== "HEALTHY" || isNonActiveOrRevoked} data-access-mode={monitorOnly ? "MONITOR_ONLY" : "REMOTE_MANAGE"}>
       <button
         className="node-select"
         onClick={() => onSelectNode(node)}
@@ -85,10 +81,10 @@ export const NodeCard: React.FC<NodeCardProps> = ({
         </div>
       </button>
       <div className="node-card-footer">
-        <span>
-          {nodeTypeLabel(node.node_type)}
+        <span title={nodeAccessModeLabel(node)}>
+          {nodeTypeLabel(node.node_type)} · {nodeAccessModeLabel(node)}
         </span>
-        {currentUser?.role === "ADMIN" ? (
+        {canOpenSsh ? (
           <button
             className="node-ssh"
             onClick={() => onOpenTerminal(node)}
@@ -99,7 +95,9 @@ export const NodeCard: React.FC<NodeCardProps> = ({
             Web SSH
           </button>
         ) : (
-          <span className="viewer-label">Chỉ đọc (Viewer)</span>
+          <span className="viewer-label" title={monitorOnly ? sshTitle : "Tài khoản chỉ có quyền xem"}>
+            {monitorOnly ? "Chỉ giám sát" : "Chỉ đọc (Viewer)"}
+          </span>
         )}
       </div>
     </article>

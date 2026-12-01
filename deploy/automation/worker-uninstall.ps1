@@ -662,6 +662,9 @@ function Preflight-Uninstall($StateData) {
     if (-not $assignment) {
         Stop-Worker 'Worker state lacks assignment record; manual review required.'
     }
+    $modeVal = Get-EntryValue $StateData 'access_mode'
+    if (-not $modeVal) { $modeVal = Get-EntryValue $assignment 'access_mode' }
+    $accessMode = if ($modeVal) { [string]$modeVal } else { 'REMOTE_MANAGE' }
 
     $allowed = Get-AllowedManagedPaths
     $conflicts = New-Object 'System.Collections.Generic.Dictionary[string,string]'
@@ -718,7 +721,7 @@ function Preflight-Uninstall($StateData) {
     $resolvedWorkerRoot = if ($workerRoot) { $workerRoot } else { Join-Path $baseData 'ZT-ServerOps\worker' }
     $resolvedAgentRoot = if ($agentRoot) { $agentRoot } else { Join-Path $baseData 'ZT-ServerOps\agent' }
 
-    if ($resolvedSshConfig -and (Test-Path -LiteralPath $resolvedSshConfig)) {
+    if ($accessMode -eq 'REMOTE_MANAGE' -and $resolvedSshConfig -and (Test-Path -LiteralPath $resolvedSshConfig)) {
         $currHash = (Get-FileHash -LiteralPath $resolvedSshConfig -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($configuredHash -and $currHash -ine $configuredHash) {
             $conflicts[$resolvedSshConfig] = 'File was modified since installation; preserving user edits.'
@@ -729,37 +732,39 @@ function Preflight-Uninstall($StateData) {
         if (Get-Command 'Assert-WorkerState' -ErrorAction SilentlyContinue) {
             Assert-WorkerState $setupState $resolvedWorkerRoot
         }
-        $hadConfig = Get-EntryValue $setupState 'HadConfig'
-        $backupPath = Get-EntryValue $setupState 'BackupPath'
-        if ($hadConfig) {
-            if (-not $backupPath -or -not (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
-                $conflicts[$resolvedSshConfig] = 'Backup file is missing; cannot safely restore.'
-            } else {
-                try {
-                    [void](Validate-BackupFile $resolvedSshConfig (Get-FileHash -LiteralPath $backupPath -Algorithm SHA256).Hash.ToLowerInvariant() $backupPath)
-                } catch {
-                    $conflicts[$resolvedSshConfig] = $_.Exception.Message
+        $setupMode = Get-EntryValue $setupState 'Mode'
+        if (-not $setupMode) { $setupMode = $accessMode }
+        if ($setupMode -eq 'REMOTE_MANAGE') {
+            $hadConfig = Get-EntryValue $setupState 'HadConfig'
+            $backupPath = Get-EntryValue $setupState 'BackupPath'
+            if ($hadConfig) {
+                if (-not $backupPath -or -not (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
+                    $conflicts[$resolvedSshConfig] = 'Backup file is missing; cannot safely restore.'
+                } else {
+                    try {
+                        [void](Validate-BackupFile $resolvedSshConfig (Get-FileHash -LiteralPath $backupPath -Algorithm SHA256).Hash.ToLowerInvariant() $backupPath)
+                    } catch {
+                        $conflicts[$resolvedSshConfig] = $_.Exception.Message
+                    }
                 }
             }
-        }
-        # Check SSH service status negative and positive:
-        # Distinguish before-state (to restore to) from installer after-state (to identify external modifications)
-        $sshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue
-        if ($sshdSvc) {
-            $sshdCim = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
+            $sshdSvc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+            if ($sshdSvc) {
+                $sshdCim = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
 
-            $expectedInstalledRunning = if ($null -ne (Get-EntryValue $setupState 'SshdInstalledRunning')) { [bool](Get-EntryValue $setupState 'SshdInstalledRunning') } else { $true }
-            $expectedInstalledStartMode = if (Get-EntryValue $setupState 'SshdInstalledStartMode') { [string](Get-EntryValue $setupState 'SshdInstalledStartMode') } else { 'Auto' }
+                $expectedInstalledRunning = if ($null -ne (Get-EntryValue $setupState 'SshdInstalledRunning')) { [bool](Get-EntryValue $setupState 'SshdInstalledRunning') } else { $true }
+                $expectedInstalledStartMode = if (Get-EntryValue $setupState 'SshdInstalledStartMode') { [string](Get-EntryValue $setupState 'SshdInstalledStartMode') } else { 'Auto' }
 
-            if ($expectedInstalledRunning -and $sshdSvc.Status -ne 'Running') {
-                $conflicts['sshd'] = 'sshd service was expected to be running after installation but is currently stopped.'
-            } elseif (-not $expectedInstalledRunning -and $sshdSvc.Status -eq 'Running') {
-                $conflicts['sshd'] = 'sshd service was expected to be stopped after installation but is currently running.'
-            }
+                if ($expectedInstalledRunning -and $sshdSvc.Status -ne 'Running') {
+                    $conflicts['sshd'] = 'sshd service was expected to be running after installation but is currently stopped.'
+                } elseif (-not $expectedInstalledRunning -and $sshdSvc.Status -eq 'Running') {
+                    $conflicts['sshd'] = 'sshd service was expected to be stopped after installation but is currently running.'
+                }
 
-            if ($sshdCim -and $expectedInstalledStartMode) {
-                if ($sshdCim.StartMode -ne $expectedInstalledStartMode) {
-                    $conflicts['sshd_startmode'] = "sshd startmode changed from $expectedInstalledStartMode to $($sshdCim.StartMode)."
+                if ($sshdCim -and $expectedInstalledStartMode) {
+                    if ($sshdCim.StartMode -ne $expectedInstalledStartMode) {
+                        $conflicts['sshd_startmode'] = "sshd startmode changed from $expectedInstalledStartMode to $($sshdCim.StartMode)."
+                    }
                 }
             }
         }
@@ -782,6 +787,7 @@ function Preflight-Uninstall($StateData) {
     return [ordered]@{
         conflicts = $conflicts
         state = $StateData
+        access_mode = $accessMode
         worker_state_path = $workerStatePath
         assignment = $assignment
         managed = $managed
@@ -971,10 +977,14 @@ function Cleanup-FirewallStep($Preflight) {
     try {
         $state = if ($Preflight -and $Preflight.state) { $Preflight.state } else { $Preflight }
         $ownedRules = Get-EntryValue $state 'owned_rules'
-        if (-not $ownedRules) {
+        $accessMode = if ($Preflight -and (Get-EntryValue $Preflight 'access_mode')) { [string](Get-EntryValue $Preflight 'access_mode') } else { 'REMOTE_MANAGE' }
+        if ($null -eq $ownedRules -or (@($ownedRules).Count -eq 0 -and $accessMode -ne 'MONITOR_ONLY')) {
             return 'REVIEW'
         }
         $rules = @($ownedRules)
+        if ($rules.Count -eq 0) {
+            return 'DONE'
+        }
         foreach ($name in $rules) {
             Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
         }
@@ -1001,6 +1011,13 @@ function Cleanup-SshStep($Preflight) {
             $setupState = Get-Content -LiteralPath $setupStatePath -Raw | ConvertFrom-Json
             if (Get-Command 'Assert-WorkerState' -ErrorAction SilentlyContinue) {
                 Assert-WorkerState $setupState $workerRoot
+            }
+            $setupMode = Get-EntryValue $setupState 'Mode'
+            if (-not $setupMode) { $setupMode = 'REMOTE_MANAGE' }
+            if ($setupMode -eq 'MONITOR_ONLY') {
+                $suffix = '.uninstalled-' + (Get-Date -Format 'yyyyMMddHHmmss')
+                Move-Item -LiteralPath $setupStatePath -Destination ($setupStatePath + $suffix) -Force -ErrorAction SilentlyContinue
+                return 'DONE'
             }
 
             if (-not $hasConflict) {

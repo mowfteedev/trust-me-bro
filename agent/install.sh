@@ -61,9 +61,20 @@ if ! grep -q 'NODE_TOKEN is required' "${BUILD_DIR}/validation.txt"; then
     exit 1
 fi
 
-if ! id -u zt-agent >/dev/null 2>&1; then
-    useradd --system --user-group --no-create-home --shell /usr/sbin/nologin zt-agent
+USE_DYNAMIC_USER="${ZT_AGENT_DYNAMIC_USER:-0}"
+if [[ "${USE_DYNAMIC_USER}" != "1" ]] && ! id -u zt-agent >/dev/null 2>&1; then
+    USE_DYNAMIC_USER=1
 fi
+
+if [[ "${USE_DYNAMIC_USER}" == "1" ]]; then
+    IDENTITY_LINES="DynamicUser=yes"
+else
+    if ! id -u zt-agent >/dev/null 2>&1; then
+        useradd --system --user-group --no-create-home --shell /usr/sbin/nologin zt-agent
+    fi
+    IDENTITY_LINES=$'User=zt-agent\nGroup=zt-agent'
+fi
+
 install -d -m 0755 -o root -g root "/opt/zt-serverops"
 install -d -m 0755 -o root -g root "${INSTALL_DIR}"
 if [[ ! -f "${ENV_TARGET}" ]]; then
@@ -94,8 +105,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=zt-agent
-Group=zt-agent
+${IDENTITY_LINES}
 WorkingDirectory=${INSTALL_DIR}
 Environment=GOMAXPROCS=1
 EnvironmentFile=${ENV_TARGET}

@@ -44,11 +44,23 @@ live cần token và ghép nối chat. Giữ khóa, env và database ngoài Git.
 
 [Bộ cài native](deploy/native/README.md) · [Khôi phục TV box](deploy/RECOVERY.md)
 
-[Thêm Worker](deploy/HD-THEM-MAY-CHU.md) · [Backup và cập nhật](docs/OPERATIONS.md) ·
+[Thêm nút được giám sát](deploy/HD-THEM-MAY-CHU.md) · [Backup và cập nhật](docs/OPERATIONS.md) ·
 [Kiểm chứng](docs/ACCEPTANCE.md) · [Kế hoạch](docs/IMPROVEMENT-PLAN.md)
 [Kết quả cải thiện](docs/RENOVATION-RESULTS.md)
 
-Bản source hiện tại cần migration **012–015** sau 011. Sao lưu trước khi cập nhật;
+## Bản đồ điểm vào chính
+
+| Nhu cầu | Điểm vào | Ghi chú |
+| :--- | :--- | :--- |
+| Build & kiểm tra tự động | [Makefile](Makefile) (`make test`, `make test-native`, `make e2e`) | Chạy unit, contract, build và E2E |
+| Demo cục bộ & chẩn đoán | [deploy/scripts/demo.py](deploy/scripts/demo.py) (`make up`, `make doctor`, `make down`) | Dựng 4 core Compose + node demo |
+| Cài Gateway & cấp lời mời | [deploy/automation/gateway.py](deploy/automation/gateway.py) | Hỗ trợ `--access-mode MONITOR_ONLY\|REMOTE_MANAGE` |
+| Cài / gỡ nút Linux | [deploy/automation/worker.py](deploy/automation/worker.py), [worker_uninstall.py](deploy/automation/worker_uninstall.py) | Dùng `DynamicUser=yes` cho `zt-agent` |
+| Cài / gỡ nút Windows | [deploy/automation/worker.ps1](deploy/automation/worker.ps1), [worker-uninstall.ps1](deploy/automation/worker-uninstall.ps1) | Dùng `NT SERVICE\ZTServerOpsAgent` (fallback `LocalService`) |
+| Đóng gói image & dịch vụ | [docker-compose.yml](docker-compose.yml), [gateway/Dockerfile](gateway/Dockerfile), [deploy/proxy/Dockerfile](deploy/proxy/Dockerfile), [deploy/wireguard/Dockerfile](deploy/wireguard/Dockerfile), [agent/Dockerfile](agent/Dockerfile) | 4 core Compose + Agent Go |
+| Sao lưu, cập nhật & khôi phục | [docs/OPERATIONS.md](docs/OPERATIONS.md), [deploy/windows/restore-worker.ps1](deploy/windows/restore-worker.ps1), [deploy/RECOVERY.md](deploy/RECOVERY.md) | Giữ volume DB, khóa và journal |
+
+Bản source hiện tại cần migration **012–017** sau 011 (017 bổ sung `access_mode` cho nút và lời mời, mặc định `REMOTE_MANAGE` cho dữ liệu cũ). Sao lưu trước khi cập nhật;
 chạy migrator/provisioner đúng image rồi tạo lại Gateway cùng helper WireGuard.
 Thông báo được lưu trong PostgreSQL, tối đa ba lần thử; Telegram có thể nhận
 trùng nếu kết nối mất sau khi đã tiếp nhận tin.

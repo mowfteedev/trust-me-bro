@@ -34,13 +34,13 @@ export const bastionRoutes: FastifyPluginAsync = async (fastify: FastifyInstance
       const { node_id } = parseResult.data;
       const user = req.user as AuthUserPayload;
 
-      // Kiểm tra node hợp lệ: ACTIVE và token chưa bị thu hồi
+      // Kiểm tra node hợp lệ: ACTIVE, token chưa bị thu hồi và cho phép quản trị từ xa
       const isUuidTarget = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(node_id);
       const targetNodeRes = await query(
         isUuidTarget
-          ? `SELECT id, name, lifecycle_state, is_token_revoked FROM nodes
+          ? `SELECT id, name, access_mode, lifecycle_state, is_token_revoked FROM nodes
              WHERE id::text = $1 LIMIT 1;`
-          : `SELECT id, name, lifecycle_state, is_token_revoked FROM nodes
+          : `SELECT id, name, access_mode, lifecycle_state, is_token_revoked FROM nodes
              WHERE name = $1 AND lifecycle_state = 'ACTIVE' AND is_token_revoked = FALSE LIMIT 1;`,
         [node_id]
       );
@@ -55,6 +55,15 @@ export const bastionRoutes: FastifyPluginAsync = async (fastify: FastifyInstance
           status: 403,
           code: 'NODE_UNAVAILABLE_OR_RETIRED',
           detail: 'Máy chủ con không tồn tại, đã bị thu hồi hoặc đang trong quy trình offboarding',
+        });
+      }
+      if (targetNodeRes.rows[0].access_mode === 'MONITOR_ONLY') {
+        return reply.status(403).send({
+          type: 'https://tools.ietf.org/html/rfc7807',
+          title: 'Máy chủ chỉ hỗ trợ giám sát',
+          status: 403,
+          code: 'NODE_MONITOR_ONLY',
+          detail: 'Máy chủ này được đăng ký ở chế độ Chỉ giám sát (MONITOR_ONLY), không cho phép mở phiên Web SSH',
         });
       }
       const canonicalNodeId = targetNodeRes.rows[0].id;

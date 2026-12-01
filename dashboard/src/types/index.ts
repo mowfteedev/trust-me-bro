@@ -1,5 +1,6 @@
 export type NodeStatus = 'HEALTHY' | 'WARNING' | 'OFFLINE';
 export type NodeType = 'DOCKER' | 'VM' | 'BARE_METAL';
+export type NodeAccessMode = 'MONITOR_ONLY' | 'REMOTE_MANAGE';
 export type UserRole = 'ADMIN' | 'VIEWER';
 
 export interface UserSession {
@@ -47,6 +48,8 @@ export interface NodeItem {
   name: string;
   ip_address: string;
   node_type: NodeType;
+  access_mode?: NodeAccessMode;
+  ssh_enabled?: boolean;
   status: NodeStatus;
   last_seen: string | null;
   created_at: string;

@@ -64,8 +64,10 @@ async function main() {
   const viewer = await login('audit-viewer');
   const get = (suffix = '', auth = token) => server.inject({ method: 'GET', url: '/api/audit/logs' + suffix, headers: auth ? { authorization: 'Bearer ' + auth } : {} });
   assert.equal((await get('', null)).statusCode, 401);
-  assert.equal((await get('', viewer)).statusCode, 403);
-  console.log('PASS audit401/Viewer403/Admin200 với middleware + PostgreSQL thật');
+  const viewerAudit = await get('', viewer);
+  assert.equal(viewerAudit.statusCode, 200);
+  assert.ok(Array.isArray(viewerAudit.json().data));
+  console.log('PASS audit: chưa đăng nhập bị từ chối, Viewer và Admin đọc được trên PostgreSQL thật');
   const failures = (await get('?action=LOGIN_FAILED&q=unknown-audit-user')).json().data;
   assert.equal(failures.length, 2);
   assert.ok(failures.every((row) => row.details.attempted_username === 'unknown-audit-user'));

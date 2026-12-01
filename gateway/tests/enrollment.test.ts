@@ -157,6 +157,32 @@ describe('scoped enrollment API', () => {
     row.last_seen=new Date();mock.ready=false;
     expect((await request()).json().verification.ssh_authenticated).toBe(false);
   });
+  it('completes monitor-only enrollment with a heartbeat and without attempting SSH', async () => {
+    acknowledge();
+    mock.query.mockResolvedValue({
+      rows: [{
+        ...registration(),
+        access_mode: 'MONITOR_ONLY',
+        ssh_username: null,
+        host_key_fingerprint: null,
+        node_status: 'HEALTHY',
+        last_seen: new Date(),
+      }],
+    });
+    const response = await request({
+      invitation_id: id,
+      wireguard_public_key: publicKey,
+      node_token: body.node_token,
+      access_mode: 'MONITOR_ONLY',
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      access_mode: 'MONITOR_ONLY',
+      enrollment_ready: true,
+      verification: { ssh_status: 'NOT_APPLICABLE', ssh_authenticated: null },
+    });
+    expect(mock.connections).toHaveLength(0);
+  });
   it('validates public Gateway identity and rejects credential-bearing or insecure registration URLs',()=>{
     const c=enrollmentPublicConfig(mock.config);expect(c.gateway_id).toMatch(/^sha256:[0-9a-f]{64}$/);
     for(const url of ['http://gateway.test','https://user:password@gateway.test','https://gateway.test/path','https://gateway.test/?secret=x']){

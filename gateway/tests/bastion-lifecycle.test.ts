@@ -413,3 +413,41 @@ it('rejects ticket creation and connection for nodes in RETIRING state', async (
     await app.close();
   }
 });
+
+it('blocks Admin ticket requests and existing tickets for monitor-only nodes', async () => {
+  vi.useRealTimers();
+  const { buildServer } = await import('../src/app.js');
+  const app = await buildServer();
+  const node = {
+    id: canonicalNodeA,
+    name: 'monitor-only',
+    access_mode: 'MONITOR_ONLY',
+    lifecycle_state: 'ACTIVE',
+    is_token_revoked: false,
+  };
+  mock.query.mockImplementation(async (sql: string) => {
+    if (sql.includes('FROM users')) return { rows: [account], rowCount: 1 };
+    if (sql.includes('FROM nodes')) return { rows: [node], rowCount: 1 };
+    return { rows: [], rowCount: 0 };
+  });
+
+  try {
+    const token = app.jwt.sign({ ...account, jti: firstJti }, { expiresIn: '1m' });
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/bastion/ticket',
+      headers: { authorization: `Bearer ${token}` },
+      payload: { node_id: canonicalNodeA },
+    });
+    expect(response.statusCode).toBe(403);
+    expect(response.json().code).toBe('NODE_MONITOR_ONLY');
+
+    const socket = new TestSocket();
+    const existingTicket = tickets.createBastionTicket(canonicalNodeA, account.id, 1, 30);
+    await session.attachBastionSession(socket as unknown as WebSocket, canonicalNodeA, existingTicket);
+    expect(socket.close).toHaveBeenCalledWith(4403, 'Node Monitor Only');
+    expect(mock.sshClients).toHaveLength(0);
+  } finally {
+    await app.close();
+  }
+});

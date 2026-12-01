@@ -82,7 +82,8 @@ def parser():
     p.add_argument('--node-name')
     p.add_argument('--node-type', choices=['VM', 'BARE_METAL'], default='VM')
     p.add_argument('--worker-os', choices=['linux', 'windows'])
-    p.add_argument('--ssh-user', default='ztuser')
+    p.add_argument('--access-mode', choices=['MONITOR_ONLY', 'REMOTE_MANAGE'], default=None)
+    p.add_argument('--ssh-user', default=None)
     p.add_argument('--expires-minutes', type=int, default=15)
     p.add_argument('--output', type=Path, help='New private invitation JSON; never printed to the terminal.')
     p.add_argument('--invitation-id')
@@ -490,17 +491,27 @@ def install(args):
 def invitation(args):
     if not args.node_name or not args.worker_os or not args.output:
         raise InstallError('invite requires --node-name, --worker-os and --output.')
+    if args.access_mode == 'MONITOR_ONLY' and args.ssh_user is not None:
+        raise InstallError('MONITOR_ONLY invitations do not accept --ssh-user.')
     target = guarded_path(args.output)
     if target.exists():
         raise InstallError('Invitation output already exists; never overwrite a previously issued code.')
     if not target.parent.is_dir() or target.parent.stat().st_mode & 0o077:
         raise InstallError('Invitation output directory must exist with private0700permissions.')
+    issue_payload = {
+        'node_name': args.node_name,
+        'worker_os': args.worker_os,
+        'node_type': args.node_type,
+        'ttl_seconds': args.expires_minutes * 60,
+    }
+    if args.access_mode is not None:
+        issue_payload['access_mode'] = args.access_mode
+    if args.access_mode != 'MONITOR_ONLY':
+        issue_payload['ssh_username'] = args.ssh_user or 'ztuser'
     # Reserve the output first; a failed issue never loses a successfully-created code.
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
-        value = admin_command(args, 'issue', {'node_name': args.node_name, 'worker_os': args.worker_os,
-                              'node_type': args.node_type, 'ssh_username': args.ssh_user,
-                              'ttl_seconds': args.expires_minutes * 60})
+        value = admin_command(args, 'issue', issue_payload)
         with os.fdopen(fd, 'w') as stream:
             fd = -1
             json.dump(value, stream, indent=2)

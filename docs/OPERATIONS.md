@@ -98,3 +98,34 @@ container này. Đóng nó bằng `docker rm -fv zt_recovery_demo` sau khi kiể
 
 Bước cutover cần thực hiện và kiểm riêng trên máy mới; diễn tập DB không tự
 xác nhận toàn bộ hệ thống đã khôi phục.
+
+## Quy trình nâng cấp EC2 (hỗ trợ migration 017 và hai chế độ)
+
+Áp dụng khi nâng cấp Gateway đang vận hành (ví dụ cụm `zt_ec2` với `keys/ec2.env`); **không** chạy lên TV Box đang hoạt động. Thực hiện theo đúng thứ tự:
+
+1. **Kiểm tra phiên bản & trạng thái nguồn**:
+   - Xác minh commit sạch trên máy build và tạo manifest đối chiếu (`python3 deploy/scripts/release_manifest.py --require-clean ...`).
+   - Ghi nhận trạng thái các nút đang chạy hiện tại (`ACTIVE / HEALTHY`).
+2. **Sao lưu PostgreSQL và cấu hình trước nâng cấp**:
+   ```sh
+   python3 deploy/scripts/recovery.py backup --project zt_ec2 \
+     --env-file keys/ec2.env --config-dir keys \
+     --output /media/private/zt-backups/before-017-YYYYMMDD
+   python3 deploy/scripts/recovery.py verify \
+     --backup /media/private/zt-backups/before-017-YYYYMMDD
+   ```
+3. **Cập nhật Gateway & áp dụng migration `017`**:
+   - Build/nạp image mới cho `gateway` và `proxy` (không xóa volume `zt_postgres_data`).
+   - Chạy `migrator` để áp dụng `017_node_access_mode.sql` và `provisioner` để giữ quyền `zt_app` / `zt_maintenance`.
+   - Recreate `gateway` (và `wireguard_gateway` nếu cần gắn lại `network_mode: service:gateway`).
+4. **Đối chiếu nút cũ & TV Box**:
+   - Kiểm tra `/readyz` trả HTTP 200, Dashboard hiển thị đầy đủ nút cũ với IP WireGuard, định danh, lịch sử và mặc định `REMOTE_MANAGE`.
+   - Kiểm tra TV Box từ Gateway (chỉ đối chiếu trạng thái `HEALTHY` và heartbeat trên Dashboard/API, không SSH hay can thiệp vào TV Box).
+   - Thử mở Web SSH với `ADMIN` trên một nút `REMOTE_MANAGE` cũ để xác nhận không hồi quy.
+5. **Thử một nút mới theo chế độ mới**:
+   - Tạo một lời mời thử `--access-mode MONITOR_ONLY`, ghép một nút lab riêng, xác nhận gửi telemetry bình thường và Gateway chặn `POST /api/bastion/ticket` (`403 NODE_MONITOR_ONLY`).
+6. **Tiêu chí tiếp tục hoặc quay lại (Rollback)**:
+   - **Tiếp tục**: `/readyz` 200, toàn bộ nút cũ giữ nguyên trạng thái `HEALTHY`, nút thử nghiệm hoạt động đúng chế độ.
+   - **Quay lại**:
+     - Nếu **chưa** phát hành lời mời hoặc đăng ký nút `MONITOR_ONLY`, có thể hạ cấp image Gateway về bản trước (vì hàm SQL 8 tham số và mặc định `REMOTE_MANAGE` vẫn tương thích).
+     - Nếu **đã** phát hành lời mời hoặc đăng ký nút `MONITOR_ONLY` (tồn tại bản ghi `ssh_username IS NULL` hoặc `host_key_fingerprint IS NULL`), **KHÔNG** hạ cấp mỗi mã nguồn Gateway về bản cũ; bắt buộc phải thu hồi/gỡ sạch mọi bản ghi `MONITOR_ONLY` hoặc khôi phục lại snapshot PostgreSQL từ bước 2 (lưu ý dữ liệu telemetry/audit phát sinh sau thời điểm sao lưu sẽ mất theo snapshot).

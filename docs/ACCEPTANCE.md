@@ -80,6 +80,17 @@ vẫn chưa kiểm chứng do NAT/WARP. Không suy PASS từ kết nối timeout
 - **CHƯA KIỂM CHỨNG:** không có bằng chứng đúng ca hoặc ca không chạy được;
   ghi lý do và bước tiếp theo, không đổi thành PASS nhờ mẫu báo cáo cũ.
 
-Reboot, mất mạng và kiểm live Telegram chỉ thực hiện ở node/môi trường được
-chủ dự án cho phép; không làm trên TV box/EC2 đang phục vụ để chạy unit test.
+Reboot, mất mạng và kiểm live Telegram chỉ thực hiện ở node/mowftee/Projects/trust-me-bro; không làm trên TV box/EC2 đang phục vụ để chạy unit test.
 Kiểm nhiều người dùng bằng lab nhỏ có giới hạn; không tự bắn tải public.
+
+## Danh sách ca kiểm thử hai chế độ & danh tính dịch vụ
+
+| Ca kiểm thử | Môi trường & Điều kiện ban đầu | Thao tác | Kết quả mong đợi & Bằng chứng | Trạng thái |
+| :--- | :--- | :--- | :--- | :--- |
+| 1. Cài mới, reboot & gỡ 2 chế độ | Debian 12 VM & Windows Server 2022 VM sạch | Tạo invite `MONITOR_ONLY` và `REMOTE_MANAGE`, cài, `reboot`, rồi `uninstall` | `MONITOR_ONLY` không mở/chỉnh SSH; `REMOTE_MANAGE` đủ Web SSH; reboot tự kết nối lại; gỡ sạch đúng `owned` (`5/5 DONE`) | **CHƯA CHẠY** |
+| 2. Nút `MONITOR_ONLY` & chặn Web SSH | Cụm Gateway + 1 nút `MONITOR_ONLY` đang `HEALTHY` | Gửi beacon, thử tạo alert offline/online, dùng `ADMIN` gọi `/api/bastion/ticket` và `/ws/terminal/:id` | Telemetry & alert chạy bình thường; Dashboard ẩn nút Web SSH (hiện `Chỉ giám sát`); Gateway trả `403 NODE_MONITOR_ONLY` / WS `4403` | **CHƯA CHẠY** |
+| 3. Quyền `ADMIN` vs `VIEWER` trên `REMOTE_MANAGE` | Nút `REMOTE_MANAGE` đang `HEALTHY`, tài khoản `ADMIN` & `VIEWER` | `ADMIN` mở Web SSH; `VIEWER` xem Dashboard và gọi trực tiếp API ticket/WS | `ADMIN` mở PTY chạy lệnh thành công; `VIEWER` bị chặn `403 FORBIDDEN` / WS `4403` | **CHƯA CHẠY** |
+| 4. Danh tính Agent & reboot | Debian VM (`DynamicUser=yes`) và Windows VM (`NT SERVICE\ZTServerOpsAgent` & `LocalService`) | Kiểm tra danh tính tiến trình, quyền đọc `.env`/`config.json`, ghi log và reboot | Linux chạy UID động, đọc `.env` `0600`, log `journalctl`; Windows đối chiếu `Win32_Service.StartName` cho cả Virtual Account và `LocalService` | **CHƯA CHẠY** |
+| 5. Gián đoạn giữa lúc cài, gỡ & đổi điểm vào | Ngắt mạng/dừng giữa bước `claim` hoặc `install`; thử đường gọi cũ | Chạy lại `install` cùng `--invite`, chạy `uninstall`, kiểm tra `make test` / `worker.ps1` gọi `setup-worker.ps1` | Retry giữ nguyên `identity_fingerprint` và `access_mode`; gỡ chỉ dọn phần `managed`; mọi điểm vào cũ/mới không gãy | **CHƯA CHẠY** |
+| 6. Nâng cấp dữ liệu cũ qua `017` | PostgreSQL có sẵn nút & lời mời từ bản trước `017` | Chạy `migrator` (`017`), giữ nguyên IP/token, retry claim v1 cũ và đăng nhập Dashboard | Nút cũ giữ nguyên IP, định danh, lịch sử, quyền SSH; retry v1 trả đúng `node_id` cũ; Agent cũ gửi số liệu bình thường | **CHƯA CHẠY** |
+| 7. Đo RAM trước và sau | Cùng VM Debian & Windows, cùng mức tải và chu kỳ beacon 3s | Đo RSS tiến trình Agent (`MemoryCurrent` / `WorkingSet64`) và RAM toàn máy trước & sau | Bảng số đo trước/sau có timestamp, lệnh đo và điều kiện tải giống nhau | **CHƯA CHẠY** |

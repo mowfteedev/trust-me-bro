@@ -10,6 +10,7 @@ ValidateOnly checks binary/config without installing, sampling or sending HTTP.
 param(
     [Parameter(Mandatory = $true)][string]$BinaryPath,
     [string]$ConfigPath,
+    [ValidateSet('VirtualAccount', 'LocalService')][string]$ServiceIdentity = 'VirtualAccount',
     [switch]$UpdateConfig,
     [switch]$ValidateOnly
 )
@@ -36,7 +37,7 @@ function Assert-NoReparsePoint([string]$Path) {
     }
 }
 
-function Set-PrivateDirectory([string]$Path, [bool]$ServiceCanWrite) {
+function Set-PrivateDirectory([string]$Path, [bool]$ServiceCanWrite, [Security.Principal.SecurityIdentifier]$ServiceSid) {
     Assert-NoReparsePoint $Path
     if (Test-Path -LiteralPath $Path) {
         $owner = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
@@ -55,13 +56,12 @@ function Set-PrivateDirectory([string]$Path, [bool]$ServiceCanWrite) {
         $rule = New-Object Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
         $acl.AddAccessRule($rule)
     }
-    $localService = New-Object Security.Principal.SecurityIdentifier('S-1-5-19')
     $rights = if ($ServiceCanWrite) { 'Modify' } else { 'ReadAndExecute' }
-    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($localService, $rights, 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($ServiceSid, $rights, 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
-function Set-PrivateFile([string]$Path) {
+function Set-PrivateFile([string]$Path, [Security.Principal.SecurityIdentifier]$ServiceSid) {
     Assert-NoReparsePoint $Path
     $acl = New-Object Security.AccessControl.FileSecurity
     $acl.SetAccessRuleProtection($true, $false)
@@ -71,8 +71,7 @@ function Set-PrivateFile([string]$Path) {
         $identity = New-Object Security.Principal.SecurityIdentifier($sid)
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', 'Allow')))
     }
-    $localService = New-Object Security.Principal.SecurityIdentifier('S-1-5-19')
-    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($localService, 'ReadAndExecute', 'Allow')))
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($ServiceSid, 'ReadAndExecute', 'Allow')))
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
@@ -106,10 +105,11 @@ Assert-NoReparsePoint $targetBinary
 Assert-NoReparsePoint $targetConfig
 Assert-NoReparsePoint $logsDir
 
+$bootstrapSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-19')
 # Secure the parent too: an unprivileged user must not replace the agent directory.
-Set-PrivateDirectory (Split-Path -Parent $installDir) $false
-Set-PrivateDirectory $installDir $false
-Set-PrivateDirectory $logsDir $true
+Set-PrivateDirectory (Split-Path -Parent $installDir) $false $bootstrapSid
+Set-PrivateDirectory $installDir $false $bootstrapSid
+Set-PrivateDirectory $logsDir $true $bootstrapSid
 $existingService = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
 if ($existingService -and $existingService.Status -ne 'Stopped') {
     Stop-Service -Name $serviceName
@@ -121,11 +121,11 @@ if (-not (Test-Path -LiteralPath $targetConfig) -or $UpdateConfig) {
     Assert-NoReparsePoint $nextConfig
     if ([IO.Path]::GetFullPath($sourceConfig) -ne [IO.Path]::GetFullPath($targetConfig)) {
         Copy-Item -LiteralPath $sourceConfig -Destination $nextConfig -Force
-        Set-PrivateFile $nextConfig
+        Set-PrivateFile $nextConfig $bootstrapSid
         Move-Item -LiteralPath $nextConfig -Destination $targetConfig -Force
     }
 }
-Set-PrivateFile $targetConfig
+Set-PrivateFile $targetConfig $bootstrapSid
 & cmd.exe /c "`"$sourceBinary`" --validate-config --config `"$targetConfig`" >nul 2>nul"
 if ($LASTEXITCODE -ne 0) { throw 'Preserved service configuration is invalid; fix config and rerun installer.' }
 
@@ -133,15 +133,15 @@ if ([IO.Path]::GetFullPath($sourceBinary) -ne [IO.Path]::GetFullPath($targetBina
     $nextBinary = Join-Path $installDir 'zt-agent.exe.new'
     Assert-NoReparsePoint $nextBinary
     Copy-Item -LiteralPath $sourceBinary -Destination $nextBinary -Force
-    Set-PrivateFile $nextBinary
+    Set-PrivateFile $nextBinary $bootstrapSid
     Move-Item -LiteralPath $nextBinary -Destination $targetBinary -Force
 }
-Set-PrivateFile $targetBinary
+Set-PrivateFile $targetBinary $bootstrapSid
 $command = '"' + $targetBinary + '" --service --config "' + $targetConfig + '"'
 
-# LocalService has no administrator rights and needs no stored account password.
-# CIM passes the quoted ImagePath as a structured string, avoiding legacy
-# Windows PowerShell native-argument quoting problems with spaces in paths.
+$startName = if ($ServiceIdentity -eq 'VirtualAccount') { "NT SERVICE\$serviceName" } else { 'NT AUTHORITY\LocalService' }
+# Create/update under LocalService first because Win32_Service.Change rejects
+# NT SERVICE\* with code 22 and sc.exe rejects password= "" with error 1057.
 if ($existingService) {
     $serviceCim = Get-CimInstance -ClassName Win32_Service -Filter "Name='$serviceName'"
     $result = Invoke-CimMethod -InputObject $serviceCim -MethodName Change -Arguments @{
@@ -154,6 +154,26 @@ if ($existingService) {
     }
 }
 if ($result.ReturnValue -ne 0) { throw ('Cannot create/configure Agent service (Windows code ' + $result.ReturnValue + ').') }
+
+if ($ServiceIdentity -eq 'VirtualAccount') {
+    & sc.exe sidtype $serviceName unrestricted
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot enable service SID for Virtual Account.' }
+    # Omit password= completely; sc.exe succeeds once sidtype unrestricted is active.
+    & sc.exe config $serviceName obj= $startName
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot configure service Virtual Account.' }
+    $serviceSid = (New-Object Security.Principal.NTAccount($startName)).Translate([Security.Principal.SecurityIdentifier])
+} else {
+    & sc.exe sidtype $serviceName none *> $null
+    $serviceSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-19')
+}
+
+# Re-apply least-privilege ACLs for the exact configured service identity before starting.
+Set-PrivateDirectory (Split-Path -Parent $installDir) $false $serviceSid
+Set-PrivateDirectory $installDir $false $serviceSid
+Set-PrivateDirectory $logsDir $true $serviceSid
+Set-PrivateFile $targetConfig $serviceSid
+Set-PrivateFile $targetBinary $serviceSid
+
 & sc.exe config $serviceName start= delayed-auto
 if ($LASTEXITCODE -ne 0) { throw 'Cannot configure delayed service start.' }
 & sc.exe description $serviceName 'Outbound WireGuard telemetry; logs in ProgramData\ZT-ServerOps\agent\logs.'
@@ -164,7 +184,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Cannot configure service recovery.' }
 if ($LASTEXITCODE -ne 0) { throw 'Cannot configure service recovery flag.' }
 Start-Service -Name $serviceName
 (Get-Service -Name $serviceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
-Write-Host 'Agent service installed/running. Existing config was kept unless -UpdateConfig was specified.'
+$actualService = Get-CimInstance -ClassName Win32_Service -Filter "Name='$serviceName'"
+if (-not $actualService -or $actualService.StartName -ine $startName) {
+    throw "Agent service identity mismatch (expected $startName)."
+}
+Write-Host ("Agent service installed/running as $startName. Existing config was kept unless -UpdateConfig was specified.")
 Write-Host ('Inspect real beacon ACK/errors: Get-Content "' + (Join-Path $logsDir 'agent.log') + '" -Tail 20')
 Write-Host 'Service controls: Stop-Service ZTServerOpsAgent; Start-Service ZTServerOpsAgent'
 Write-Host 'Running service status alone does not prove telemetry delivery; confirm ACK and dashboard heartbeat.'

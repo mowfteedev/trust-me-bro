@@ -26,10 +26,13 @@ export function publicSshKey(value: string): { key: string; fingerprint: string 
     fingerprint: 'SHA256:' + crypto.createHash('sha256').update(bytes).digest('base64').replace(/=+$/, '') };
 }
 
+export type AccessMode = 'MONITOR_ONLY' | 'REMOTE_MANAGE';
+
 const ClaimInput = z.object({
   invitation_id: z.string().uuid(),
   wireguard_public_key: z.string().length(44),
-  ssh_host_public_key: z.string().min(60).max(512),
+  ssh_host_public_key: z.string().min(60).max(512).nullable().optional(),
+  access_mode: z.enum(['MONITOR_ONLY', 'REMOTE_MANAGE']).optional(),
   node_token: z.string().regex(/^[A-Za-z0-9_-]{32,128}$/),
 }).strict();
 
@@ -37,9 +40,25 @@ export function normalizeEnrollmentClaim(raw: unknown) {
   const parsed = ClaimInput.safeParse(raw);
   if (!parsed.success) throw new EnrollmentError(400, 'INVALID_ENROLLMENT_PAYLOAD');
   const value = parsed.data;
-  const ssh = publicSshKey(value.ssh_host_public_key);
-  return { ...value, wireguard_public_key: publicWireGuardKey(value.wireguard_public_key),
-    ssh_host_public_key: ssh.key, host_key_fingerprint: ssh.fingerprint };
+  const hasSshKey = typeof value.ssh_host_public_key === 'string';
+
+  // Reject self-contradictory payloads before reaching SQL.
+  if (value.access_mode === 'MONITOR_ONLY' && hasSshKey) {
+    throw new EnrollmentError(400, 'INVALID_ENROLLMENT_PAYLOAD');
+  }
+  if (value.access_mode === 'REMOTE_MANAGE' && !hasSshKey) {
+    throw new EnrollmentError(400, 'INVALID_ENROLLMENT_PAYLOAD');
+  }
+
+  const ssh = hasSshKey ? publicSshKey(value.ssh_host_public_key as string) : null;
+  return {
+    invitation_id: value.invitation_id,
+    wireguard_public_key: publicWireGuardKey(value.wireguard_public_key),
+    ssh_host_public_key: ssh ? ssh.key : null,
+    host_key_fingerprint: ssh ? ssh.fingerprint : null,
+    access_mode: value.access_mode ?? null,
+    node_token: value.node_token,
+  };
 }
 
 export function digest(value: string): string { return crypto.createHash('sha256').update(value).digest('hex'); }

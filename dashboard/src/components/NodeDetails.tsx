@@ -24,7 +24,15 @@ import {
   nodeTypeLabel,
 } from "../utils/format.js";
 import { MetricsChart } from "./MetricsChart.js";
-import { getNodeCpuPercent, getNodeRamPercent, getNodeDiskPercent } from "../utils/fleet.js";
+import {
+  canUserOpenNodeSsh,
+  getNodeCpuPercent,
+  getNodeDiskPercent,
+  getNodeRamPercent,
+  getNodeSshActionState,
+  isNodeMonitorOnly,
+  nodeAccessModeLabel,
+} from "../utils/fleet.js";
 import { StatusBadge } from "./StatusBadge.js";
 
 interface NodeDetailsProps {
@@ -87,16 +95,9 @@ export const NodeDetails: React.FC<NodeDetailsProps> = ({
       ? "Hệ điều hành máy ảo"
       : "Hệ điều hành Worker";
 
-  const sshDisabled = node.status === "OFFLINE" || sourceStale || isOffboardingOrRemoved;
-  const sshTitle = isRemoved
-    ? "Máy chủ đã gỡ bỏ"
-    : isOffboardingOrRemoved
-      ? "Máy chủ đang trong quá trình gỡ bỏ (truy cập SSH đã bị thu hồi)"
-      : node.status === "OFFLINE"
-        ? "Máy chủ đang Offline"
-        : sourceStale
-          ? "Chưa đồng bộ được với Gateway"
-          : `Mở Web SSH ${node.name}`;
+  const monitorOnly = isNodeMonitorOnly(node);
+  const canOpenSsh = canUserOpenNodeSsh(node, currentUser);
+  const { disabled: sshDisabled, title: sshTitle } = getNodeSshActionState(node, sourceStale);
 
   return (
     <section
@@ -106,6 +107,7 @@ export const NodeDetails: React.FC<NodeDetailsProps> = ({
       className="detail-panel panel"
       aria-label={`Tài nguyên ${node.name}`}
       data-stale={sourceStale || node.status !== "HEALTHY" || isOffboardingOrRemoved}
+      data-access-mode={monitorOnly ? "MONITOR_ONLY" : "REMOTE_MANAGE"}
     >
       <header className="detail-heading">
         <div>
@@ -118,6 +120,8 @@ export const NodeDetails: React.FC<NodeDetailsProps> = ({
             <span>IP VPN: <b>{node.ip_address}</b></span>
             <i aria-hidden="true" />
             {nodeTypeLabel(node.node_type)}
+            <i aria-hidden="true" />
+            <span>Chế độ: <b>{nodeAccessModeLabel(node)}</b></span>
           </span>
         </div>
         <div className="node-context-actions">
@@ -164,7 +168,7 @@ export const NodeDetails: React.FC<NodeDetailsProps> = ({
             </button>
           ) : null}
 
-          {currentUser?.role === "ADMIN" ? (
+          {canOpenSsh ? (
             <button
               type="button"
               className="button primary"
@@ -177,9 +181,9 @@ export const NodeDetails: React.FC<NodeDetailsProps> = ({
               <ArrowUpRight size={14} aria-hidden="true" />
             </button>
           ) : (
-            <span className="read-only-label">
+            <span className="read-only-label" title={monitorOnly ? sshTitle : "Tài khoản chỉ có quyền xem"}>
               <LockKeyhole size={15} aria-hidden="true" />
-              Chỉ xem
+              {monitorOnly ? "Chỉ giám sát" : "Chỉ xem"}
             </span>
           )}
         </div>

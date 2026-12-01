@@ -25,6 +25,12 @@ async function login(username, password) {
   assert.equal(response.status, 200);
   return response.body.token;
 }
+function hasExpectedOutput(rendered, expected, expectedUser) {
+  if (rendered.includes(expected)) return true;
+  // Windows ConPTY can strip the trailing newline before returning to the user prompt.
+  if (shell !== 'windows' || !expected.endsWith('\n')) return false;
+  return rendered.includes(`${expected.slice(0, -1)}${expectedUser}@`);
+}
 async function terminal(nodeId, ticket, command, expected, expectedUser) {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(`ws://10.100.0.1:3000/ws/terminal/${nodeId}`, { localAddress: '10.100.0.1', headers: { 'X-Forwarded-For': '192.0.2.99' } });
@@ -52,7 +58,7 @@ async function terminal(nodeId, ticket, command, expected, expectedUser) {
       // Windows ConPTY may emit ANSI control sequences around line breaks.
       rendered = output.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
         .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/\r/g, '');
-      if (rendered.includes(expected)) { complete = true; socket.close(); }
+      if (hasExpectedOutput(rendered, expected, expectedUser)) { complete = true; socket.close(); }
     });
     socket.on('error', (error) => { clearTimeout(timeout); reject(error); });
     socket.on('close', () => {

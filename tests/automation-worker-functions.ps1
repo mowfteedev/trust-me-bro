@@ -34,6 +34,12 @@ function Fake-Reply($Invite){
     return [pscustomobject]$reply
 }
 Passed 'Parser accepted Worker script'
+$webFailure = [Net.WebException]::new('private-fixture-message', [Net.WebExceptionStatus]::TrustFailure)
+$diagnostic = Get-SafeWebExceptionDiagnostic $webFailure ([pscustomobject]@{ LastFailure = 'PinnedRootThumbprintMismatch' })
+if ($diagnostic -ne 'status=TrustFailure; tls=PinnedRootThumbprintMismatch') {
+    throw 'HTTPS diagnostic must report the failure class and omit exception text.'
+}
+Passed 'HTTPS diagnosis exposes safe failure classes only'
 $binary=New-Object byte[] 128
 $binary[0]=77;$binary[1]=90;$binary[60]=64;$binary[64]=80;$binary[65]=69;$binary[68]=0x64;$binary[69]=0x86
 Check-WindowsBinary $binary 'AMD64';Passed 'PE64 Agent architecture matches host'

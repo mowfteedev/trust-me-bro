@@ -100,11 +100,22 @@ def ssh_public_key(value: object) -> str:
 
 
 def validate_invite(value: dict, worker_os: str, allow_expired: bool = False) -> dict:
-    required = {'version', 'gateway_id', 'registration_url', 'wireguard_endpoint',
-                'wireguard_public_key', 'gateway_vpn_ip', 'bastion_public_key',
-                'invitation_id', 'join_token', 'expires_at', 'node_name',
-                'node_type', 'worker_os', 'ssh_username'}
-    if set(value) != required or value['version'] != 1 or isinstance(value['version'], bool):
+    if not isinstance(value, dict) or value.get('version') != 1 or isinstance(value.get('version'), bool):
+        raise InstallError('Unsupported or incomplete invitation format.')
+
+    shared = {'version', 'gateway_id', 'registration_url', 'wireguard_endpoint',
+              'wireguard_public_key', 'gateway_vpn_ip', 'invitation_id',
+              'join_token', 'expires_at', 'node_name', 'node_type', 'worker_os'}
+    if 'access_mode' in value:
+        mode = value.get('access_mode')
+        if mode not in ('MONITOR_ONLY', 'REMOTE_MANAGE'):
+            raise InstallError('Unsupported invitation access_mode.')
+        required = shared | {'access_mode'} if mode == 'MONITOR_ONLY' else shared | {'access_mode', 'bastion_public_key', 'ssh_username'}
+    else:
+        mode = 'REMOTE_MANAGE'
+        required = shared | {'bastion_public_key', 'ssh_username'}
+
+    if set(value) != required:
         raise InstallError('Unsupported or incomplete invitation format.')
     if any(not isinstance(value[key], str) for key in required - {'version'}):
         raise InstallError('Invitation fields must be strings.')
@@ -137,13 +148,14 @@ def validate_invite(value: dict, worker_os: str, allow_expired: bool = False) ->
         raise InstallError('Invitation does not match the Worker OS/type.')
     if not re.fullmatch(r'[a-zA-Z0-9_-]{3,64}', invite['node_name']):
         raise InstallError('Worker name is invalid.')
-    if not re.fullmatch(r'[a-z][a-z0-9_-]{0,19}', invite['ssh_username']):
-        raise InstallError('SSH account must be a regular dedicated account name.')
-    if invite['ssh_username'] in ('root', 'admin', 'administrator'):
-        raise InstallError('SSH enrollment cannot use a privileged account.')
+    if mode == 'REMOTE_MANAGE':
+        if not re.fullmatch(r'[a-z][a-z0-9_-]{0,19}', invite['ssh_username']):
+            raise InstallError('SSH account must be a regular dedicated account name.')
+        if invite['ssh_username'] in ('root', 'admin', 'administrator'):
+            raise InstallError('SSH enrollment cannot use a privileged account.')
+        ssh_public_key(invite['bastion_public_key'])
     if not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', invite['join_token']):
         raise InstallError('Invitation code is invalid.')
-    ssh_public_key(invite['bastion_public_key'])
     return invite
 
 
@@ -154,12 +166,22 @@ def invite_fingerprint(invite: dict) -> str:
 def validate_assignment(data: dict, invite: dict) -> dict:
     if not isinstance(data, dict) or data.get('version') != 1 or data.get('status') not in ('PENDING', 'READY'):
         raise InstallError('Gateway returned an unsupported enrollment response.')
+    is_mode_aware = 'access_mode' in invite
+    expected_mode = invite.get('access_mode', 'REMOTE_MANAGE')
     fixed = ('gateway_id', 'invitation_id', 'registration_url', 'node_name', 'node_type', 'worker_os',
-             'ssh_username', 'gateway_vpn_ip', 'wireguard_endpoint', 'wireguard_public_key')
+             'gateway_vpn_ip', 'wireguard_endpoint', 'wireguard_public_key')
     if any(data.get(key) != invite[key] for key in fixed):
         raise InstallError('Gateway response differs from the trusted invitation.')
-    if ssh_public_key(data.get('bastion_public_key')) != ssh_public_key(invite['bastion_public_key']):
-        raise InstallError('Gateway SSH identity differs from the invitation.')
+    if is_mode_aware and data.get('access_mode') != expected_mode:
+        raise InstallError('Gateway access_mode differs from the trusted invitation.')
+    if expected_mode == 'MONITOR_ONLY':
+        if data.get('ssh_username') is not None or data.get('bastion_public_key') is not None:
+            raise InstallError('Gateway returned unexpected SSH identity for MONITOR_ONLY Worker.')
+    else:
+        if data.get('ssh_username') != invite['ssh_username']:
+            raise InstallError('Gateway response differs from the trusted invitation.')
+        if ssh_public_key(data.get('bastion_public_key')) != ssh_public_key(invite['bastion_public_key']):
+            raise InstallError('Gateway SSH identity differs from the invitation.')
     try:
         uuid.UUID(data['node_id'])
         address = ipaddress.IPv4Address(data['node_ip'])
@@ -172,8 +194,25 @@ def validate_assignment(data: dict, invite: dict) -> dict:
     if data.get('peer_ready') is not (data['status'] == 'READY'):
         raise InstallError('Gateway peer acknowledgement is inconsistent.')
     check = data.get('verification')
-    if not isinstance(check, dict) or set(check) != {'peer_applied', 'heartbeat_recent', 'ssh_authenticated'} or any(type(x) is not bool for x in check.values()):
+    if not isinstance(check, dict):
         raise InstallError('Gateway verification evidence is incomplete.')
+    if is_mode_aware:
+        expected_keys = {'peer_applied', 'heartbeat_recent', 'ssh_applicable', 'ssh_status', 'ssh_authenticated'}
+        if set(check) != expected_keys:
+            raise InstallError('Gateway verification evidence is incomplete.')
+        if type(check['peer_applied']) is not bool or type(check['heartbeat_recent']) is not bool or type(check['ssh_applicable']) is not bool:
+            raise InstallError('Gateway verification evidence is incomplete.')
+        if expected_mode == 'MONITOR_ONLY':
+            if check['ssh_applicable'] is not False or check['ssh_status'] != 'NOT_APPLICABLE' or check['ssh_authenticated'] is not None:
+                raise InstallError('Gateway SSH verification state is inconsistent for MONITOR_ONLY.')
+        else:
+            if check['ssh_applicable'] is not True or check['ssh_status'] not in ('PENDING', 'VERIFIED') or type(check['ssh_authenticated']) is not bool:
+                raise InstallError('Gateway SSH verification state is inconsistent for REMOTE_MANAGE.')
+        if type(data.get('enrollment_ready')) is not bool:
+            raise InstallError('Gateway enrollment_ready flag is missing.')
+    else:
+        if set(check) != {'peer_applied', 'heartbeat_recent', 'ssh_authenticated'} or any(type(x) is not bool for x in check.values()):
+            raise InstallError('Gateway verification evidence is incomplete.')
     return data
 
 

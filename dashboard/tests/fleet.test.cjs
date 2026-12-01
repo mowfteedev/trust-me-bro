@@ -83,3 +83,16 @@ test('sorting leaves input order and node identities intact for selection by id'
   assert.equal(filterAndSortNodes(input, '', 'HEALTHY', 'name').some(item => item.id === selected.id), false);
   assert.equal(selected.status, 'WARNING');
 });
+
+test('only Admin can access Web SSH, and monitor-only nodes disallow it for every role', async () => {
+  const { canUserOpenNodeSsh, getNodeSshActionState, nodeAccessModeLabel } = await fleet;
+  const managed = { ...node('managed'), access_mode: 'REMOTE_MANAGE', ssh_enabled: true };
+  const monitor = { ...node('monitor'), access_mode: 'MONITOR_ONLY', ssh_enabled: false };
+
+  assert.equal(canUserOpenNodeSsh(managed, { role: 'ADMIN' }), true);
+  assert.equal(canUserOpenNodeSsh(managed, { role: 'VIEWER' }), false);
+  assert.equal(canUserOpenNodeSsh(monitor, { role: 'ADMIN' }), false);
+  assert.equal(getNodeSshActionState(monitor, false).disabled, true);
+  assert.equal(nodeAccessModeLabel(monitor), 'Chỉ giám sát');
+  assert.equal(canUserOpenNodeSsh(node('legacy'), { role: 'ADMIN' }), true);
+});

@@ -335,7 +335,7 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
     }
 
     const nodesRes = await query(
-      `SELECT n.id, n.name, n.ip_address, n.node_type, n.status, n.last_seen, n.created_at,
+      `SELECT n.id, n.name, n.ip_address, n.node_type, n.access_mode, n.status, n.last_seen, n.created_at,
               n.lifecycle_state, n.is_token_revoked,
               public.is_node_enrolled(n.id) AS is_enrolled,
               m.cpu_percent,
@@ -360,31 +360,36 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
     );
 
     // Chuyển đổi dữ liệu chuẩn cho Frontend
-    const mappedNodes = nodesRes.rows.map((row: any) => ({
-      id: row.id,
-      name: row.name,
-      ip_address: row.ip_address,
-      node_type: row.node_type,
-      status: row.status,
-      lifecycle_state: row.lifecycle_state,
-      is_token_revoked: row.is_token_revoked,
-      is_enrolled: Boolean(row.is_enrolled),
-      last_seen: row.last_seen,
-      created_at: row.created_at,
-      latest_metric: row.cpu_percent !== null ? {
-        cpu_percent: Number(row.cpu_percent),
-        memory_used_bytes: Number(row.ram_used_bytes),
-        memory_total_bytes: Number(row.ram_total_bytes),
-        ram_percent: Number(row.ram_percent),
-        disk_percent: Number(row.disk_percent),
-        network_rx_bytes: Number(row.network_rx_bytes),
-        network_tx_bytes: Number(row.network_tx_bytes),
-        uptime_seconds: Number(row.uptime_seconds),
-        disk_used_bytes: Number(row.disk_used_bytes),
-        disk_total_bytes: Number(row.disk_total_bytes),
-        recorded_at: row.recorded_at,
-      } : undefined,
-    }));
+    const mappedNodes = nodesRes.rows.map((row: any) => {
+      const accessMode = row.access_mode === 'MONITOR_ONLY' ? 'MONITOR_ONLY' : 'REMOTE_MANAGE';
+      return {
+        id: row.id,
+        name: row.name,
+        ip_address: row.ip_address,
+        node_type: row.node_type,
+        access_mode: accessMode,
+        ssh_enabled: accessMode === 'REMOTE_MANAGE',
+        status: row.status,
+        lifecycle_state: row.lifecycle_state,
+        is_token_revoked: row.is_token_revoked,
+        is_enrolled: Boolean(row.is_enrolled),
+        last_seen: row.last_seen,
+        created_at: row.created_at,
+        latest_metric: row.cpu_percent !== null ? {
+          cpu_percent: Number(row.cpu_percent),
+          memory_used_bytes: Number(row.ram_used_bytes),
+          memory_total_bytes: Number(row.ram_total_bytes),
+          ram_percent: Number(row.ram_percent),
+          disk_percent: Number(row.disk_percent),
+          network_rx_bytes: Number(row.network_rx_bytes),
+          network_tx_bytes: Number(row.network_tx_bytes),
+          uptime_seconds: Number(row.uptime_seconds),
+          disk_used_bytes: Number(row.disk_used_bytes),
+          disk_total_bytes: Number(row.disk_total_bytes),
+          recorded_at: row.recorded_at,
+        } : undefined,
+      };
+    });
 
     return reply.status(200).send({
       success: true,

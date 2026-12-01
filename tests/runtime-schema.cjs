@@ -1,4 +1,4 @@
-// Upgrade PostgreSQL thật 007→010 trong DB tạm; không sửa DB demo/người dùng.
+// Upgrade PostgreSQL thật từ schema 007 đến hiện tại trong DB tạm.
 // Fastify inject kiểm tra API thật, payload byte/percent là dữ liệu kiểm thử.
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -80,7 +80,17 @@ async function main() {
   }
   const before = await snapshot();
   await runMigrations();
-  assert.deepEqual(await snapshot(), before);
+  const after = await snapshot();
+  const legacyRelations = new Set(before.foreignKeys.map((key) => key.relation));
+  assert.deepEqual({
+    ...after,
+    foreignKeys: after.foreignKeys.filter((key) => legacyRelations.has(key.relation)),
+  }, {
+    ...before,
+    nodes: before.nodes.map(({ data }) => ({
+      data: { ...data, lifecycle_state: 'ACTIVE', retired_at: null, access_mode: 'REMOTE_MANAGE' },
+    })),
+  });
   const applied = await testAdmin.query('SELECT name,applied_at::text FROM schema_migrations ORDER BY name');
   assert.deepEqual(applied.rows.map((row) => row.name), migrations);
   assert.equal((await testAdmin.query('SELECT ssh_username FROM nodes WHERE id=$1', [nodeId])).rows[0].ssh_username, null);
@@ -100,7 +110,7 @@ async function main() {
     WHERE table_schema='public' AND table_name='alerts' AND column_name='resolved'`)).rows[0].n, 0);
   assert.equal((await testAdmin.query('SELECT count(*)::int n FROM alerts WHERE resolved_at IS NULL')).rows[0].n, 1);
   assert.equal((await testAdmin.query('SELECT count(*)::int n FROM alerts WHERE resolved_at IS NOT NULL')).rows[0].n, 1);
-  console.log('PASS upgrade007→010 giữ UUID/FK/history/users/alerts/audit; resolution từ timestamp, SSH fallback NULL và rerun không đổi dữ liệu (DB thật)');
+  console.log('PASS nâng cấp schema 007 giữ UUID/khóa ngoại cũ/lịch sử/tài khoản/cảnh báo/audit và áp dụng mặc định cho nút cũ (DB thật)');
   await testAdmin.query("SELECT create_daily_metrics_partition((now() AT TIME ZONE 'UTC')::date + 2)");
   const storedRatios = await testAdmin.query(`SELECT table_name,column_name FROM information_schema.columns
     WHERE table_schema='public' AND (table_name='metrics_history' OR table_name LIKE 'metrics_history_%')

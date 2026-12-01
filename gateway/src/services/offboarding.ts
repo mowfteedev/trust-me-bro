@@ -6,6 +6,9 @@ import { query } from './db.js';
 import { enrollmentPublicConfig } from './enrollment-contract.js';
 import { terminateSessionsForNode } from './bastion/registry.js';
 import { invalidateTicketsForNode } from './bastion/tickets.js';
+import { readBoundedIpcFile, safeDirectory } from './ipc-files.js';
+
+export { safeDirectory };
 
 export class OffboardingError extends Error {
   constructor(public readonly status: number, public readonly code: string, message?: string) {
@@ -24,36 +27,8 @@ export interface PendingOffboardingRow {
   created_at: Date | string;
 }
 
-export function safeDirectory(directory: string, writable: boolean): void {
-  if (!path.isAbsolute(directory) || fs.realpathSync(directory) !== path.resolve(directory)) {
-    throw new Error('Invalid directory');
-  }
-  const stat = fs.lstatSync(directory);
-  if (!stat.isDirectory() || (stat.mode & 0o022) !== 0) throw new Error('Unsafe directory');
-  if (writable && ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.())) {
-    throw new Error('Unsafe request directory');
-  }
-  if (!writable && config.NODE_ENV !== 'test' && stat.uid !== 0) {
-    throw new Error('Unsafe acknowledgement owner');
-  }
-}
-
 export function readRemovalFile(filename: string, acknowledgement: boolean): string | null {
-  let fd: number | undefined;
-  try {
-    fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.size > 512 || (stat.mode & 0o022)
-      || (acknowledgement && config.NODE_ENV !== 'test' && stat.uid !== 0)) {
-      throw new Error('Invalid removal file');
-    }
-    return fs.readFileSync(fd, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-  }
+  return readBoundedIpcFile(filename, acknowledgement, 512, 'Invalid removal file');
 }
 
 export const HELPER_ERROR_WHITELIST = new Set([

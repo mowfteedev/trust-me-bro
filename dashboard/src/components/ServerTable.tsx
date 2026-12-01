@@ -2,7 +2,15 @@ import React from "react";
 import { Eye, Server, Terminal } from "lucide-react";
 import type { NodeItem, UserSession } from "../types/index.js";
 import { formatAge, formatBytes, formatDateTime, nodeTypeLabel } from "../utils/format.js";
-import { getNodeCpuPercent, getNodeDiskPercent, getNodeRamPercent } from "../utils/fleet.js";
+import {
+  canUserOpenNodeSsh,
+  getNodeCpuPercent,
+  getNodeDiskPercent,
+  getNodeRamPercent,
+  getNodeSshActionState,
+  isNodeMonitorOnly,
+  nodeAccessModeLabel,
+} from "../utils/fleet.js";
 import { StatusBadge } from "./StatusBadge.js";
 
 export interface ServerTableProps {
@@ -57,18 +65,11 @@ export const ServerTable: React.FC<ServerTableProps> = ({
             const metric = node.latest_metric;
             const isNonActiveOrRevoked = (node.lifecycle_state && node.lifecycle_state !== "ACTIVE") || node.is_token_revoked === true;
             const oldData = sourceStale || node.status !== "HEALTHY" || isNonActiveOrRevoked;
-            const sshDisabled = node.status === "OFFLINE" || sourceStale || isNonActiveOrRevoked;
-            const sshHint = node.lifecycle_state === "REMOVED"
-              ? "Máy chủ đã gỡ bỏ"
-              : isNonActiveOrRevoked
-                ? "Máy chủ đang gỡ bỏ (truy cập SSH đã thu hồi)"
-                : node.status === "OFFLINE"
-                  ? "Máy chủ đang Offline"
-                  : sourceStale
-                    ? "Chưa đồng bộ được với Gateway"
-                    : `Mở Web SSH ${node.name}`;
+            const monitorOnly = isNodeMonitorOnly(node);
+            const canOpenSsh = canUserOpenNodeSsh(node, currentUser);
+            const { disabled: sshDisabled, title: sshHint } = getNodeSshActionState(node, sourceStale);
             return (
-              <tr key={node.id} data-selected={selected} data-stale={oldData} data-lifecycle={node.lifecycle_state}>
+              <tr key={node.id} data-selected={selected} data-stale={oldData} data-lifecycle={node.lifecycle_state} data-access-mode={monitorOnly ? "MONITOR_ONLY" : "REMOTE_MANAGE"}>
                 <th scope="row" className="fleet-table-name-cell">
                   <button
                     type="button"
@@ -85,7 +86,11 @@ export const ServerTable: React.FC<ServerTableProps> = ({
                   </button>
                 </th>
                 <td><span className="fleet-table-ip">{node.ip_address}</span></td>
-                <td><span className="fleet-table-type">{nodeTypeLabel(node.node_type)}</span></td>
+                <td>
+                  <span className="fleet-table-type" title={nodeAccessModeLabel(node)}>
+                    {nodeTypeLabel(node.node_type)} · {nodeAccessModeLabel(node)}
+                  </span>
+                </td>
                 <td><StatusBadge status={node.status} lifecycleState={node.lifecycle_state} /></td>
                 <td><ResourceValue value={getNodeCpuPercent(node)} kind="cpu" title={`Mẫu: ${formatDateTime(metric?.recorded_at)}`} /></td>
                 <td><ResourceValue value={getNodeRamPercent(node)} kind="ram" title={`${formatBytes(metric?.memory_used_bytes)} / ${formatBytes(metric?.memory_total_bytes)}`} /></td>
@@ -105,7 +110,7 @@ export const ServerTable: React.FC<ServerTableProps> = ({
                   )}
                 </td>
                 <td>
-                  {currentUser?.role === "ADMIN" ? (
+                  {canOpenSsh ? (
                     <button
                       type="button"
                       className="fleet-table-ssh"
@@ -117,7 +122,9 @@ export const ServerTable: React.FC<ServerTableProps> = ({
                       <Terminal size={15} aria-hidden="true" /> Web SSH
                     </button>
                   ) : (
-                    <span className="fleet-table-viewer viewer-label"><Eye size={14} aria-hidden="true" /> Chỉ xem</span>
+                    <span className="fleet-table-viewer viewer-label" title={monitorOnly ? sshHint : "Tài khoản chỉ có quyền xem"}>
+                      <Eye size={14} aria-hidden="true" /> {monitorOnly ? "Chỉ giám sát" : "Chỉ xem"}
+                    </span>
                   )}
                 </td>
               </tr>

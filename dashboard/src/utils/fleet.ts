@@ -1,6 +1,44 @@
-import type { NodeItem, NodeStatus } from "../types/index.js";
+import type { NodeItem, NodeStatus, UserSession } from "../types/index.js";
 
 export type FleetSort = "name" | "status" | "cpu" | "ram";
+
+export function isNodeMonitorOnly(node: Pick<NodeItem, "access_mode" | "ssh_enabled">): boolean {
+  return node.access_mode === "MONITOR_ONLY" || node.ssh_enabled === false;
+}
+
+export function nodeAccessModeLabel(node: Pick<NodeItem, "access_mode" | "ssh_enabled">): string {
+  return isNodeMonitorOnly(node) ? "Chỉ giám sát" : "Giám sát + quản trị từ xa";
+}
+
+export function canUserOpenNodeSsh(
+  node: Pick<NodeItem, "access_mode" | "ssh_enabled">,
+  currentUser?: Pick<UserSession, "role"> | null,
+): boolean {
+  return currentUser?.role === "ADMIN" && !isNodeMonitorOnly(node);
+}
+
+export function getNodeSshActionState(
+  node: Pick<NodeItem, "name" | "status" | "lifecycle_state" | "is_token_revoked" | "access_mode" | "ssh_enabled">,
+  sourceStale: boolean,
+): { disabled: boolean; title: string } {
+  const isNonActiveOrRevoked = (node.lifecycle_state && node.lifecycle_state !== "ACTIVE") || node.is_token_revoked === true;
+  if (isNodeMonitorOnly(node)) {
+    return { disabled: true, title: "Nút được giám sát ở chế độ Chỉ giám sát, không hỗ trợ Web SSH" };
+  }
+  if (node.lifecycle_state === "REMOVED") {
+    return { disabled: true, title: "Nút đã gỡ bỏ" };
+  }
+  if (isNonActiveOrRevoked) {
+    return { disabled: true, title: "Nút đang gỡ bỏ (truy cập SSH đã thu hồi)" };
+  }
+  if (node.status === "OFFLINE") {
+    return { disabled: true, title: "Nút đang Offline" };
+  }
+  if (sourceStale) {
+    return { disabled: true, title: "Chưa đồng bộ được với Gateway" };
+  }
+  return { disabled: false, title: `Mở Web SSH ${node.name}` };
+}
 
 const STATUS_PRIORITY: Record<NodeStatus, number> = {
   OFFLINE: 0,

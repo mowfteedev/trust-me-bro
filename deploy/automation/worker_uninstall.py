@@ -91,9 +91,13 @@ def preflight_uninstall(value: dict | None) -> dict:
         raise InstallError('Worker state lacks original services record; manual review required.')
 
     allowed = allowed_managed_paths()
+    access_mode = value.get('access_mode') or assignment.get('access_mode', 'REMOTE_MANAGE')
+    ssh_only_paths = {worker.SSH_PUBLIC, worker.SSH_CONFIG, worker.SSH_UNIT}
 
     # Fail closed if unowned managed files exist on disk (legacy / insufficient journal)
     for p in allowed:
+        if access_mode == 'MONITOR_ONLY' and p in ssh_only_paths:
+            continue
         if p.exists() and str(p) not in managed:
             raise InstallError(f'Unmanaged configuration file exists without journal ownership: {p}; manual review required.')
 
@@ -132,6 +136,7 @@ def preflight_uninstall(value: dict | None) -> dict:
     return {
         'conflicts': conflicts,
         'assignment': assignment,
+        'access_mode': access_mode,
         'original_services': original_services,
         'managed': managed,
     }
@@ -316,6 +321,12 @@ def cleanup_ssh(preflight: dict) -> str:
     ssh_unit = worker.SSH_UNIT
     ssh_public = worker.SSH_PUBLIC
     conflicts = preflight['conflicts']
+    managed = preflight['managed']
+    if (preflight.get('access_mode') == 'MONITOR_ONLY'
+            and str(ssh_config) not in managed
+            and str(ssh_unit) not in managed
+            and str(ssh_public) not in managed):
+        return 'DONE'
 
     try:
         ok_unit = restore_or_remove_managed_file(ssh_unit, preflight)

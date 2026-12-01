@@ -19,8 +19,10 @@ export const enrollmentRoutes: FastifyPluginAsync = async app => {
     } catch (error) {
       const failure = error instanceof EnrollmentError ? error : new EnrollmentError(503, 'ENROLLMENT_UNAVAILABLE');
       if (failure.status === 503) reply.header('Retry-After', '3');
-      return reply.status(failure.status).send({ status: failure.status, code: failure.code,
-        detail: 'Không thể hoàn tất ghép Worker; kiểm tra mã ghép, cấu hình và trạng thái Gateway.' });
+      const detail = failure.code === 'ENROLLMENT_MODE_MISMATCH'
+        ? 'Chế độ đăng ký hoặc thông tin SSH không khớp với lời mời đã cấp.'
+        : 'Không thể hoàn tất ghép Worker; kiểm tra mã ghép, cấu hình và trạng thái Gateway.';
+      return reply.status(failure.status).send({ status: failure.status, code: failure.code, detail });
     }
   });
 };
