@@ -111,7 +111,7 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
     try {
       // 3. Tra cứu điểm qua chỉ mục B-Tree UNIQUE trên token_hash.
       const nodeRes = await query(
-        'SELECT id, name, ip_address, token_hash, status, is_token_revoked, lifecycle_state FROM nodes WHERE token_hash = $1 LIMIT 1;',
+        'SELECT id, name, ip_address, access_mode, token_hash, status, is_token_revoked, lifecycle_state FROM nodes WHERE token_hash = $1 LIMIT 1;',
         [inputHash]
       );
 
@@ -256,7 +256,7 @@ export const telemetryRoutes: FastifyPluginAsync = async (fastify: FastifyInstan
               [node.id, cpuAlertMessage]
             );
             await enqueueAlertNotification(client, created.rows[0].id, 'OPEN',
-              formatTelegramAlert(node.name, 'WARNING', cpuAlertMessage));
+              formatTelegramAlert(node.name, 'WARNING', cpuAlertMessage, undefined, node.access_mode));
             await client.query(
               `INSERT INTO audit_logs (node_id, action, target, details)
                VALUES ($1, 'CPU_HIGH', $2, $3);`,

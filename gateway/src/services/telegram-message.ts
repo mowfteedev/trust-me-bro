@@ -8,7 +8,13 @@ const vietnamTime = new Intl.DateTimeFormat('vi-VN', {
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 });
 
-export function formatTelegramAlert(nodeName: string, severity: Severity, message: string, now = new Date()): string {
+export function formatTelegramAlert(
+  nodeName: string,
+  severity: Severity,
+  message: string,
+  now = new Date(),
+  accessMode?: 'MONITOR_ONLY' | 'REMOTE_MANAGE'
+): string {
   let title = 'Thông báo hệ thống';
   let details = [message];
   const cpu = /^CPU_HIGH: (.+) CPU (\d+(?:\.\d+)?)% >= (\d+(?:\.\d+)?)%\.$/.exec(message);
@@ -17,9 +23,12 @@ export function formatTelegramAlert(nodeName: string, severity: Severity, messag
   // Only translate known event payloads; preserve custom messages and test labels verbatim.
   if (cpu?.[1] === nodeName && Number(cpu[2]) <= 100 && Number(cpu[3]) <= 100 && Number(cpu[2]) >= Number(cpu[3])) {
     title = 'CPU cao';
+    const action = accessMode === 'MONITOR_ONLY'
+      ? 'Đề nghị: Kiểm tra tiến trình sử dụng CPU trực tiếp trên máy.'
+      : 'Đề nghị: Kiểm tra tiến trình sử dụng CPU qua Web SSH.';
     details = [
       `CPU ghi nhận: ${cpu[2]}%`, `Ngưỡng cảnh báo: ≥ ${cpu[3]}%`,
-      'Đề nghị: Kiểm tra tiến trình sử dụng CPU qua Web SSH.',
+      action,
     ];
   } else if (offline?.[1] === nodeName && Number.isSafeInteger(Number(offline[3])) && Number(offline[3]) > 0) {
     title = 'Mất kết nối máy chủ';

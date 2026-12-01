@@ -180,6 +180,19 @@ describe('durable CPU/offline incident lifecycle (mock DB)', () => {
     expect(intents()).toHaveLength(0);
     expect(mock.tx.mock.calls.some(([sql]) => sql.includes('INSERT INTO metrics_history'))).toBe(false);
   });
+  it.each([
+    ['MONITOR_ONLY', 'Đề nghị: Kiểm tra tiến trình sử dụng CPU trực tiếp trên máy.', false],
+    ['REMOTE_MANAGE', 'Đề nghị: Kiểm tra tiến trình sử dụng CPU qua Web SSH.', true],
+  ] as const)('passes %s access_mode from the token-owning node record into CPU alert text', async (accessMode, expectedAdvice, expectsWebSsh) => {
+    mock.query.mockResolvedValue({ rows: [{ ...node, access_mode: accessMode }], rowCount: 1 });
+    incidentDatabase();
+    expect((await beacon(92)).statusCode).toBe(200);
+    expect(intents()).toHaveLength(1);
+    const alertText = intents()[0][1][2] as string;
+    expect(alertText).toContain(expectedAdvice);
+    expect(alertText.includes('Web SSH')).toBe(expectsWebSsh);
+    expect(mock.sendAlert).not.toHaveBeenCalled();
+  });
 });
 
 describe('Liveness notification persistence (mock DB)', () => {

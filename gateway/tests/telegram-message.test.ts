@@ -35,8 +35,19 @@ describe('Telegram alert text', () => {
     expect(text).toContain('ZT-ServerOps | CPU cao');
     expect(text).toContain('Mức độ: Cảnh báo\nMáy chủ: node-windows-01');
     expect(text).toContain('CPU ghi nhận: 93.75%\nNgưỡng cảnh báo: ≥ 85%');
-    expect(text).toContain('Kiểm tra tiến trình sử dụng CPU');
+    expect(text).toContain('Đề nghị: Kiểm tra tiến trình sử dụng CPU qua Web SSH.');
     expect(text).not.toContain('CPU_HIGH:');
+  });
+
+  it('tailors CPU action advice for MONITOR_ONLY vs REMOTE_MANAGE access modes', () => {
+    const monitorText = formatTelegramAlert('tvbox-armbian', 'WARNING',
+      'CPU_HIGH: tvbox-armbian CPU 91% >= 85%.', time, 'MONITOR_ONLY');
+    expect(monitorText).toContain('Đề nghị: Kiểm tra tiến trình sử dụng CPU trực tiếp trên máy.');
+    expect(monitorText).not.toContain('Web SSH');
+
+    const remoteText = formatTelegramAlert('vm-debian-01', 'WARNING',
+      'CPU_HIGH: vm-debian-01 CPU 91% >= 85%.', time, 'REMOTE_MANAGE');
+    expect(remoteText).toContain('Đề nghị: Kiểm tra tiến trình sử dụng CPU qua Web SSH.');
   });
 
   it('describes lost heartbeats without claiming the machine is powered off', () => {
