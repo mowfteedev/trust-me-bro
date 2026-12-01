@@ -325,5 +325,77 @@ class RealTLSTests(unittest.TestCase):
             support.claim(self.invite, self.payload, self.cert)
 
 
+class PreflightArchTests(unittest.TestCase):
+    def _run_preflight(self, access_mode, available_tools):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / 'zt-agent'
+            data = bytearray(64)
+            data[:6] = b'\x7fELF\x02\x01'
+            data[18:20] = (62).to_bytes(2, 'little')
+            binary.write_bytes(data)
+            digest = hashlib.sha256(data).hexdigest()
+
+            os_release = root / 'os-release'
+            os_release.write_text('ID=arch\nNAME="Arch Linux"\n')
+            systemd_dir = root / 'systemd'
+            systemd_dir.mkdir()
+            meminfo = root / 'meminfo'
+            meminfo.write_text('MemTotal: 1048576 kB\n')
+
+            real_path = Path
+
+            def fake_path(value):
+                if value == '/etc/os-release':
+                    return os_release
+                if value == '/run/systemd/system':
+                    return systemd_dir
+                if value == '/proc/meminfo':
+                    return meminfo
+                return real_path(value)
+
+            invite = {**invitation(), 'access_mode': access_mode}
+            with patch.object(worker, 'Path', side_effect=fake_path), \
+                    patch.object(worker.platform, 'system', return_value='Linux'), \
+                    patch.object(worker.platform, 'machine', return_value='x86_64'), \
+                    patch.object(worker.shutil, 'which', side_effect=lambda name: f'/usr/bin/{name}' if name in available_tools else None), \
+                    patch.object(worker.shutil, 'disk_usage', return_value=type('Disk', (), {'free': 1024 * 1024 * 1024})()), \
+                    patch.object(worker.os, 'geteuid', return_value=1000), \
+                    patch.object(worker.pwd, 'getpwnam', side_effect=KeyError('missing')), \
+                    patch.object(worker, 'run', return_value=b''), \
+                    patch.object(worker, 'STATE', root / 'state'), \
+                    patch.object(worker, 'JOURNAL', root / 'state' / 'state.json'), \
+                    patch.object(worker, 'TUNNEL', root / 'zt-worker.conf'), \
+                    patch.object(worker, 'FIREWALL', root / 'zt-worker.nft'), \
+                    patch.object(worker, 'FIREWALL_UNIT', root / 'zt-worker-fw.service'), \
+                    patch.object(worker, 'AGENT_ENV', root / 'agent.env'), \
+                    patch.object(worker, 'AGENT_DIR', root / 'agent-dir'), \
+                    patch.object(worker, 'AGENT_UNIT', root / 'zt-agent.service'), \
+                    patch.object(worker, 'SSH_CONFIG', root / 'sshd_config'), \
+                    patch.object(worker, 'HOST_KEY', root / 'host_key'), \
+                    patch.object(worker, 'SSH_PUBLIC', root / 'host_key.pub'), \
+                    patch.object(worker, 'SSH_UNIT', root / 'ssh.service'):
+                return worker.preflight(invite, binary, digest)
+
+    def test_arch_monitor_only_allows_preinstalled_tools_without_packages(self):
+        plan = self._run_preflight('MONITOR_ONLY', {'systemctl', 'wg', 'wg-quick', 'nft', 'ip'})
+        self.assertTrue(plan['can_install'])
+        self.assertEqual(plan['issues'], [])
+        self.assertEqual(plan['packages_to_install'], [])
+        self.assertEqual(plan['access_mode'], 'MONITOR_ONLY')
+
+    def test_arch_monitor_only_rejects_missing_tools_without_package_install(self):
+        plan = self._run_preflight('MONITOR_ONLY', {'systemctl', 'wg', 'ip'})
+        self.assertFalse(plan['can_install'])
+        self.assertEqual(plan['packages_to_install'], [])
+        self.assertTrue(any('Arch Linux' in issue and 'wireguard-tools' in issue for issue in plan['issues']))
+
+    def test_arch_rejects_remote_manage_mode(self):
+        plan = self._run_preflight('REMOTE_MANAGE', {'systemctl', 'wg', 'wg-quick', 'nft', 'ip', 'sshd'})
+        self.assertFalse(plan['can_install'])
+        self.assertEqual(plan['packages_to_install'], [])
+        self.assertIn('Arch Linux only supports MONITOR_ONLY mode.', plan['issues'])
+
+
 if __name__ == '__main__':
     unittest.main()

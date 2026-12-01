@@ -83,8 +83,11 @@ sudo python3 deploy/automation/gateway.py revoke --invitation-id INVITATION_UUID
 
 ## Nút Linux (Worker Linux)
 
-Debian/Ubuntu amd64/arm64, systemd, root tại console. Bộ cài có thể cài các
-gói WireGuard/nftables (và OpenSSH nếu chọn `REMOTE_MANAGE`) còn thiếu.
+Debian/Ubuntu amd64/arm64, systemd, root tại console (tự động cài các gói
+WireGuard/nftables/OpenSSH còn thiếu qua `apt-get`).
+Riêng Arch Linux (`ID=arch` hoặc `ID_LIKE=arch`, systemd) chỉ hỗ trợ chế độ
+`MONITOR_ONLY` khi đã cài sẵn `wireguard-tools`, `nftables` và `iproute2`; bộ cài
+không tự gọi `pacman`.
 - Chế độ **Chỉ giám sát** (`MONITOR_ONLY`): giữ nguyên firewall/SSH/dịch vụ sẵn có của chủ máy, chỉ lọc inbound trên interface `zt-worker` (`policy accept` toàn host).
 - Chế độ **Giám sát + quản trị từ xa** (`REMOTE_MANAGE`): giới hạn SSH của nút vào VPN và áp dụng bảng firewall riêng; cấu hình cũ được sao lưu.
 - Dịch vụ `zt-agent.service` trên đường cài mới chạy với `DynamicUser=yes`, đọc `.env` (`0600 root:root`) qua systemd và ghi log ra `journald`.
@@ -137,7 +140,7 @@ Không tự tải/chạy executable chưa kiểm. CA nội bộ dùng `-CaFile`.
 - **Giám sát + quản trị từ xa (`REMOTE_MANAGE`, hoặc mặc định v1)**: dùng cho VM/máy chủ chuyên dụng cần Admin mở Web SSH qua WireGuard. Yêu cầu tài khoản SSH thường (không `root`/`sudo`/`Administrators`), `sshd` chỉ lắng nghe trên IP VPN và cấu hình firewall bảo vệ cổng 22.
 - **Nền tảng & kiến trúc hỗ trợ**:
   - Gateway: Linux `amd64`/`arm64`, Docker Compose v2, kernel WireGuard.
-  - Nút Linux: Debian / Ubuntu `amd64` / `arm64`, chạy `systemd`.
+  - Nút Linux: Debian / Ubuntu `amd64` / `arm64`, chạy `systemd` (Arch Linux chỉ hỗ trợ `MONITOR_ONLY` khi đã cài sẵn `wireguard-tools`, `nftables`, `iproute2`).
   - Nút Windows: Windows 10/11 hoặc Windows Server 2022 `amd64`, PowerShell 5.1+.
 - **Theo dõi số liệu & xử lý khi chờ lâu**:
   - Kiểm tra tại nút: Linux chạy `sudo python3 deploy/automation/worker.py status --invite <file.json>` và xem `journalctl -u zt-agent -n 30`; Windows chạy `.\deploy\automation\worker.ps1 -Action status` và xem `C:\ProgramData\ZT-ServerOps\agent\logs\agent.log`.

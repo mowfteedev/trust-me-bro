@@ -107,8 +107,10 @@ def preflight(invite: dict, binary: Path, digest: str, *, install: bool = False,
     if platform.system() != 'Linux' or platform.machine() not in ('x86_64', 'aarch64'):
         errors.append('A 64-bit Linux amd64/arm64 Worker is required.')
     os_release = Path('/etc/os-release').read_text() if Path('/etc/os-release').exists() else ''
-    if not re.search(r'(?m)^(?:ID|ID_LIKE)=.*(?:debian|ubuntu)', os_release):
-        errors.append('Automatic package setup supports Debian/Ubuntu only.')
+    is_debian_like = bool(re.search(r'(?m)^(?:ID|ID_LIKE)=.*(?:debian|ubuntu)', os_release))
+    is_arch_like = not is_debian_like and bool(re.search(r'(?m)^(?:ID|ID_LIKE)=.*\barch\b', os_release))
+    if not is_debian_like and not is_arch_like:
+        errors.append('Automatic setup supports Debian/Ubuntu, or Arch Linux in MONITOR_ONLY mode with preinstalled tools.')
     if not shutil.which('systemctl') or not Path('/run/systemd/system').is_dir():
         errors.append('A running systemd is required; container demos use their own fixture.')
     if install and os.geteuid() != 0:
@@ -124,10 +126,18 @@ def preflight(invite: dict, binary: Path, digest: str, *, install: bool = False,
     if shutil.disk_usage('/').free < 128 * 1024 * 1024:
         errors.append('At least 128 MiB of free disk space is required.')
     mode = invite_access_mode(invite)
+    if is_arch_like and mode != 'MONITOR_ONLY':
+        errors.append('Arch Linux only supports MONITOR_ONLY mode.')
     required_tools = NEEDED_COMMON if mode == 'MONITOR_ONLY' else NEEDED
     missing = sorted({package for name, package in required_tools.items() if not shutil.which(name)})
-    if missing and (not allow_packages or not shutil.which('apt-get')):
-        errors.append('Required WireGuard/nftables' + ('/OpenSSH' if mode == 'REMOTE_MANAGE' else '') + ' tools are missing.')
+    if is_arch_like:
+        if missing:
+            errors.append('Required WireGuard/nftables tools are missing on Arch Linux; install wireguard-tools, nftables and iproute2 manually first.')
+        packages_to_install = []
+    else:
+        if missing and (not allow_packages or not shutil.which('apt-get')):
+            errors.append('Required WireGuard/nftables' + ('/OpenSSH' if mode == 'REMOTE_MANAGE' else '') + ' tools are missing.')
+        packages_to_install = missing
     previous = state()
     if previous and previous.get('phase') != 'uninstalled' and previous.get('invite_fingerprint') != invite_fingerprint(invite):
         errors.append('Worker already belongs to another invitation; its identity is preserved.')
@@ -169,7 +179,7 @@ def preflight(invite: dict, binary: Path, digest: str, *, install: bool = False,
         pass
     notes.append('No router/Cloudflare/security-group changes. Independent Internet and reboot checks remain separate.')
     return {'scope': 'read_only_preflight', 'can_install': not errors, 'issues': errors,
-            'packages_to_install': missing, 'node_name': invite['node_name'],
+            'packages_to_install': packages_to_install, 'node_name': invite['node_name'],
             'access_mode': mode,
             'gateway_id': invite['gateway_id'], 'agent_sha256': digest.lower(),
             'existing_install': bool(previous), 'notes': notes}
@@ -423,6 +433,7 @@ After=wg-quick@zt-worker.service zt-worker-firewall.service
 ''', value)
 
     managed_write(FIREWALL, firewall_text(gateway, transport, mode), value)
+    nft_bin = shutil.which('nft') or '/usr/sbin/nft'
     managed_write(FIREWALL_UNIT, f'''[Unit]
 Description=ZT dedicated Worker inbound guard
 Before=ssh.service wg-quick@zt-worker.service
@@ -430,7 +441,7 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/sbin/nft -f {FIREWALL}
+ExecStart={nft_bin} -f {FIREWALL}
 RemainAfterExit=yes
 
 [Install]
