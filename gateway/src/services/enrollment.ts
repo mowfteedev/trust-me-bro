@@ -64,7 +64,7 @@ async function verifySsh(record: Registration): Promise<boolean> {
       if (finished) return; finished = true; clearTimeout(timer);
       connection.end(); connection.destroy(); resolve(value);
     };
-    const timer = setTimeout(() => done(false), 4000);
+    const timer = setTimeout(() => done(false), 8500);
     connection.on('error', () => done(false));
     connection.on('close', () => done(false));
     // Authentication is portable across Linux and Windows default SSH shells.
@@ -74,7 +74,7 @@ async function verifySsh(record: Registration): Promise<boolean> {
       validateBastionKey(config.BASTION_SSH_KEY_PATH);
       const fingerprint = Buffer.from(expectedFingerprint.slice(7), 'base64').toString('hex');
       connection.connect({ host: record.node_ip, port: 22, username: sshUsername,
-        privateKey: fs.readFileSync(config.BASTION_SSH_KEY_PATH), readyTimeout: 3000,
+        privateKey: fs.readFileSync(config.BASTION_SSH_KEY_PATH), readyTimeout: 8000,
         hostHash: 'sha256', hostVerifier: (hash: string) => hash === fingerprint,
         algorithms: { serverHostKey: ['ssh-ed25519'] }, tryKeyboard: false });
     } catch { done(false); }
