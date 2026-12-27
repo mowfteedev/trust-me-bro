@@ -38,12 +38,11 @@ evidence*/
 
 # Tài liệu và bộ nhớ chỉ giữ cục bộ
 /docs/
-!/docs/
-/docs/*
-!/docs/IMPROVEMENT-PLAN.md
-!/docs/OPERATIONS.md
-!/docs/ACCEPTANCE.md
-!/docs/RENOVATION-RESULTS.md
+/deploy/ec2/ACCEPTANCE-*.md
+/deploy/ec2/DEPLOYMENT-*.md
+/deploy/ec2/EXCEL-*.md
+/deploy/automation/VERIFICATION.md
+/tests/legacy/
 /.memory/
 /*.md
 !/README.md
